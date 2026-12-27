@@ -1,0 +1,2529 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>DL Route Optimizer</title>
+
+  <!-- iOS Home Screen / Standalone Web App (Solid status bar so top buttons are never frosted) -->
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="DL Optimizer" />
+  <meta name="theme-color" content="#ffffff" id="meta-theme-color" />
+
+  <!-- Crisp Inline SVG App Icon & Favicon -->
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%234f46e5'/%3E%3Cstop offset='1' stop-color='%237c3aed'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='128' height='128' rx='28' fill='url(%23g)'/%3E%3Cpath d='M72 20L34 70h26l-6 38 40-52H68l4-36z' fill='%23fde047'/%3E%3C/svg%3E" />
+  <link rel="apple-touch-icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%234f46e5'/%3E%3Cstop offset='1' stop-color='%237c3aed'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='128' height='128' rx='28' fill='url(%23g)'/%3E%3Cpath d='M72 20L34 70h26l-6 38 40-52H68l4-36z' fill='%23fde047'/%3E%3C/svg%3E" />
+
+  <!-- Google Fonts: Inter -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: { sans: ['Inter', 'system-ui', '-apple-system', 'sans-serif'] }
+        }
+      }
+    };
+  </script>
+
+  <!-- React 18 & Babel Standalone -->
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <style>
+    * { -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      font-family: 'Inter', system-ui, -apple-system, sans-serif;
+      overscroll-behavior-y: none;
+    }
+    .safe-top {
+      padding-top: max(10px, env(safe-area-inset-top));
+    }
+    .safe-bottom {
+      padding-bottom: max(10px, env(safe-area-inset-bottom));
+    }
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+    /* Smooth iOS wheel snap */
+    .wheel-scroll {
+      scroll-snap-type: y mandatory;
+      -webkit-overflow-scrolling: touch;
+    }
+    .wheel-item {
+      scroll-snap-align: center;
+    }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 antialiased">
+  <div id="root">
+    <div style="min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;font-family:Inter,system-ui,sans-serif;color:#4f46e5;">
+      <div style="width:32px;height:32px;border:3px solid #e0e7ff;border-top-color:#4f46e5;border-radius:50%;animation:spin 0.8s linear infinite;"></div>
+      <div style="font-size:14px;font-weight:600;">Loading Disneyland Route Optimizer...</div>
+    </div>
+    <style>@keyframes spin{to{transform:rotate(360deg)}}</style>
+  </div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useMemo, useRef, useCallback } = React;
+
+    /* =========================================================================
+       INTERNAL UX & OPTIMIZATION REQUIREMENTS
+       1. Disneyland Multi Pass Rules (Strictly Enforced):
+          - 1 reservation at a time + 2-Hour Rule: Next LL unlocks at
+            min(scanInMin, windowEndMin, max(480, bookedAtMin) + 120).
+          - No ride tiers: All 13 Multi Pass attractions open equally at rope drop.
+          - Once per ride, per day (usedLLRidesByDay). Rise Single Pass is separate.
+       2. Decoupled <2h Scan-In Churn + Midday 2-Hr Rule Stacking:
+          - Scanning into most recent Multi Pass unlocks next booking immediately
+            ("In LL Line" row placed directly beneath that ride).
+          - Midday 3-5h return windows trigger 2-Hr Rule bookings interleaved
+            between standby rides/meals so user never goes >2h without booking.
+       3. Side-by-Side 5-Min Time Wheels:
+          - Window Start (+60m End auto-populated) & Booked At (Next <= 2h/exp).
+          - Impossible Booked At times (> Window Start) greyed out & blocked.
+       4. Plan Mode Isolation:
+          - Plan mode uses Holiday Model waits & manual down overrides only so
+            live evening waits/breakdowns never pollute morning simulations.
+       ========================================================================= */
+
+    const STORAGE_KEY = 'dl_holiday_optimizer_v7';
+    const LEGACY_STORAGE_KEY = 'dl_holiday_optimizer_v6';
+
+    /* ---------- INLINE SVG ICONS (Zero external icon dependencies) ---------- */
+    const Icon = ({ children, size = 16, className = '' }) => (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        className={className}
+      >
+        {children}
+      </svg>
+    );
+
+    const Icons = {
+      Zap: (p) => <Icon {...p}><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" /></Icon>,
+      Clock: (p) => <Icon {...p}><circle cx="12" cy="12" r="10" /><polyline points="12 6 12 12 16 14" /></Icon>,
+      List: (p) => <Icon {...p}><line x1="8" y1="6" x2="21" y2="6" /><line x1="8" y1="12" x2="21" y2="12" /><line x1="8" y1="18" x2="21" y2="18" /><line x1="3" y1="6" x2="3.01" y2="6" /><line x1="3" y1="12" x2="3.01" y2="12" /><line x1="3" y1="18" x2="3.01" y2="18" /></Icon>,
+      Map: (p) => <Icon {...p}><polygon points="1 6 1 22 8 18 16 22 23 18 23 2 16 6 8 2 1 6" /><line x1="8" y1="2" x2="8" y2="18" /><line x1="16" y1="6" x2="16" y2="22" /></Icon>,
+      BarChart: (p) => <Icon {...p}><line x1="18" y1="20" x2="18" y2="10" /><line x1="12" y1="20" x2="12" y2="4" /><line x1="6" y1="20" x2="6" y2="14" /></Icon>,
+      Sparkles: (p) => <Icon {...p}><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z" /><path d="M19 3l.7 2.1L22 5.8l-2.3.7L19 8.6l-.7-2.1-2.3-.7 2.3-.7L19 3z" /></Icon>,
+      Moon: (p) => <Icon {...p}><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" /></Icon>,
+      Sun: (p) => <Icon {...p}><circle cx="12" cy="12" r="5" /><line x1="12" y1="1" x2="12" y2="3" /><line x1="12" y1="21" x2="12" y2="23" /><line x1="4.22" y1="4.22" x2="5.64" y2="5.64" /><line x1="18.36" y1="18.36" x2="19.78" y2="19.78" /><line x1="1" y1="12" x2="3" y2="12" /><line x1="21" y1="12" x2="23" y2="12" /><line x1="4.22" y1="19.78" x2="5.64" y2="18.36" /><line x1="18.36" y1="5.64" x2="19.78" y2="4.22" /></Icon>,
+      Eye: (p) => <Icon {...p}><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" /><circle cx="12" cy="12" r="3" /></Icon>,
+      Refresh: (p) => <Icon {...p}><polyline points="23 4 23 10 17 10" /><polyline points="1 20 1 14 7 14" /><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" /></Icon>,
+      X: (p) => <Icon {...p}><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></Icon>,
+      Check: (p) => <Icon {...p}><polyline points="20 6 9 17 4 12" /></Icon>,
+      Lock: (p) => <Icon {...p}><rect x="3" y="11" width="18" height="11" rx="2" ry="2" /><path d="M7 11V7a5 5 0 0 1 10 0v4" /></Icon>,
+      Star: (p) => <Icon {...p}><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" /></Icon>,
+      Edit: (p) => <Icon {...p}><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" /><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" /></Icon>,
+      Undo: (p) => <Icon {...p}><polyline points="9 14 4 9 9 4" /><path d="M20 20v-7a4 4 0 0 0-4-4H4" /></Icon>,
+      Plus: (p) => <Icon {...p}><line x1="12" y1="5" x2="12" y2="19" /><line x1="5" y1="12" x2="19" y2="12" /></Icon>,
+      ChevronUp: (p) => <Icon {...p}><polyline points="18 15 12 9 6 15" /></Icon>,
+      ChevronDown: (p) => <Icon {...p}><polyline points="6 9 12 15 18 9" /></Icon>,
+      Grip: (p) => <Icon {...p}><circle cx="9" cy="6" r="1.2" fill="currentColor" /><circle cx="15" cy="6" r="1.2" fill="currentColor" /><circle cx="9" cy="12" r="1.2" fill="currentColor" /><circle cx="15" cy="12" r="1.2" fill="currentColor" /><circle cx="9" cy="18" r="1.2" fill="currentColor" /><circle cx="15" cy="18" r="1.2" fill="currentColor" /></Icon>,
+      Footprints: (p) => <Icon {...p}><path d="M4 16v-2.38C4 11.5 2.97 10.5 3 8c.03-2.72 1.49-6 4.5-6C9.37 2 10 3.8 10 5.5c0 3.11-2 5.66-2 8.68V16a2 2 0 1 1-4 0Z" /><path d="M20 20v-2.38c0-2.12 1.03-3.12 1-5.62-.03-2.72-1.49-6-4.5-6C14.63 6 14 7.8 14 9.5c0 3.11 2 5.66 2 8.68V20a2 2 0 1 0 4 0Z" /></Icon>,
+      AlertTriangle: (p) => <Icon {...p}><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" /><line x1="12" y1="9" x2="12" y2="13" /><line x1="12" y1="17" x2="12.01" y2="17" /></Icon>,
+      Trash: (p) => <Icon {...p}><polyline points="3 6 5 6 21 6" /><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" /></Icon>
+    };
+
+    /* ---------- LANDS & WALKING MATRIX (Minutes) ---------- */
+    const LAND_COORDS = {
+      HUB: { name: 'Main St / Hub', x: 50, y: 76, color: '#64748b' },
+      ADV: { name: 'Adventureland', x: 30, y: 66, color: '#16a34a' },
+      NOS: { name: 'New Orleans Sq', x: 20, y: 55, color: '#9333ea' },
+      BAYOU: { name: 'Bayou Country', x: 14, y: 42, color: '#0284c7' },
+      FRONT: { name: 'Frontierland', x: 33, y: 50, color: '#d97706' },
+      SWGE: { name: "Galaxy's Edge", x: 20, y: 20, color: '#334155' },
+      FANT: { name: 'Fantasyland', x: 53, y: 42, color: '#ec4899' },
+      TOON: { name: 'Toontown', x: 52, y: 18, color: '#ef4444' },
+      TOM: { name: 'Tomorrowland', x: 76, y: 58, color: '#2563eb' }
+    };
+
+    const WALK_MATRIX = {
+      HUB:   { HUB: 1, ADV: 4, NOS: 6, BAYOU: 8, FRONT: 4, SWGE: 10, FANT: 4, TOON: 9, TOM: 4 },
+      ADV:   { HUB: 4, ADV: 1, NOS: 3, BAYOU: 5, FRONT: 3, SWGE: 7, FANT: 6, TOON: 10, TOM: 7 },
+      NOS:   { HUB: 6, ADV: 3, NOS: 1, BAYOU: 3, FRONT: 3, SWGE: 5, FANT: 7, TOON: 10, TOM: 9 },
+      BAYOU: { HUB: 8, ADV: 5, NOS: 3, BAYOU: 1, FRONT: 5, SWGE: 3, FANT: 8, TOON: 10, TOM: 11 },
+      FRONT: { HUB: 4, ADV: 3, NOS: 3, BAYOU: 5, FRONT: 1, SWGE: 5, FANT: 4, TOON: 8, TOM: 7 },
+      SWGE:  { HUB: 10, ADV: 7, NOS: 5, BAYOU: 3, FRONT: 5, SWGE: 1, FANT: 6, TOON: 7, TOM: 11 },
+      FANT:  { HUB: 4, ADV: 6, NOS: 7, BAYOU: 8, FRONT: 4, SWGE: 6, FANT: 1, TOON: 5, TOM: 4 },
+      TOON:  { HUB: 9, ADV: 10, NOS: 10, BAYOU: 10, FRONT: 8, SWGE: 7, FANT: 5, TOON: 1, TOM: 7 },
+      TOM:   { HUB: 4, ADV: 7, NOS: 9, BAYOU: 11, FRONT: 7, SWGE: 11, FANT: 4, TOON: 7, TOM: 1 }
+    };
+
+    function getWalkTime(fromLand, toLand) {
+      if (!fromLand || !toLand) return 4;
+      return (WALK_MATRIX[fromLand] && WALK_MATRIX[fromLand][toLand]) || 6;
+    }
+
+    /* ---------- DISNEYLAND ATTRACTIONS & HOLIDAY WAIT MODEL ---------- */
+    // Hourly waits from 8 AM (idx 0) to 11 PM (idx 15)
+    const RIDES = {
+      rise: {
+        id: 'rise', name: 'Rise', fullName: 'Rise of the Resistance', land: 'SWGE',
+        group: 'headliner', llType: 'SP', duration: 22, closeMin: 1320,
+        qtMatch: ['rise of the resistance'],
+        waits: [35, 65, 85, 95, 105, 100, 95, 90, 95, 85, 80, 70, 60, 50, 45, 40]
+      },
+      indy: {
+        id: 'indy', name: 'Indy', fullName: 'Indiana Jones Adventure', land: 'ADV',
+        group: 'headliner', llType: 'MP', duration: 14, closeMin: 1440,
+        qtMatch: ['indiana jones'],
+        selloutMin: 1080,
+        waits: [25, 45, 65, 75, 85, 85, 80, 75, 75, 70, 65, 60, 55, 45, 35, 25],
+        leadTimes: [30, 55, 90, 140, 185, 220, 240, 210, 180, 150, 110, 80, 55, 35, 25, 20]
+      },
+      space: {
+        id: 'space', name: 'Space', fullName: 'Space Mountain', land: 'TOM',
+        group: 'headliner', llType: 'MP', duration: 14, closeMin: 1440,
+        qtMatch: ['space mountain'],
+        selloutMin: 1110,
+        waits: [25, 45, 70, 85, 90, 90, 85, 80, 80, 75, 70, 65, 60, 50, 40, 30],
+        leadTimes: [35, 65, 95, 145, 195, 230, 250, 225, 190, 160, 120, 85, 60, 40, 25, 20]
+      },
+      haunted: {
+        id: 'haunted', name: 'Haunted', fullName: 'Haunted Mansion Holiday', land: 'NOS',
+        group: 'headliner', llType: 'MP', duration: 15, closeMin: 1440,
+        qtMatch: ['haunted mansion'],
+        selloutMin: 1140,
+        waits: [20, 40, 65, 85, 95, 90, 85, 80, 75, 70, 65, 60, 50, 40, 30, 20],
+        leadTimes: [25, 50, 85, 130, 165, 195, 200, 180, 150, 125, 95, 70, 45, 30, 20, 15]
+      },
+      matterhorn: {
+        id: 'matterhorn', name: 'Matterhorn', fullName: 'Matterhorn Bobsleds', land: 'FANT',
+        group: 'headliner', llType: 'MP', duration: 12, closeMin: 1440,
+        qtMatch: ['matterhorn'],
+        selloutMin: 1170,
+        waits: [20, 35, 55, 70, 80, 85, 80, 75, 70, 65, 60, 55, 45, 40, 30, 20],
+        leadTimes: [25, 45, 80, 120, 160, 195, 210, 185, 155, 125, 90, 65, 45, 30, 20, 15]
+      },
+      runaway: {
+        id: 'runaway', name: 'Railway', fullName: "Mickey & Minnie's Runaway Railway", land: 'TOON',
+        group: 'headliner', llType: 'MP', duration: 14, closeMin: 1320,
+        qtMatch: ['runaway railway'],
+        selloutMin: 1200,
+        waits: [20, 35, 55, 65, 75, 75, 70, 65, 60, 55, 50, 45, 40, 35, 25, 20],
+        leadTimes: [25, 45, 75, 115, 145, 170, 180, 160, 135, 105, 80, 55, 35, 25, 20, 15]
+      },
+      bigthunder: {
+        id: 'bigthunder', name: 'Big Thunder', fullName: 'Big Thunder Mountain Railroad', land: 'FRONT',
+        group: 'major', llType: 'MP', duration: 12, closeMin: 1440,
+        qtMatch: ['big thunder'],
+        selloutMin: 1230,
+        waits: [15, 25, 40, 50, 60, 60, 55, 55, 50, 50, 45, 40, 35, 30, 25, 15],
+        leadTimes: [20, 35, 60, 95, 130, 160, 175, 160, 135, 110, 85, 60, 40, 25, 20, 15]
+      },
+      tianas: {
+        id: 'tianas', name: "Tiana's", fullName: "Tiana's Bayou Adventure", land: 'BAYOU',
+        group: 'major', llType: 'MP', duration: 16, closeMin: 1380,
+        qtMatch: ["tiana's bayou", 'tiana'],
+        selloutMin: 1170,
+        waits: [15, 25, 40, 55, 65, 70, 65, 55, 45, 40, 35, 30, 25, 20, 15, 15],
+        leadTimes: [20, 35, 65, 105, 140, 165, 170, 145, 110, 85, 60, 40, 25, 20, 15, 15]
+      },
+      smugglers: {
+        id: 'smugglers', name: 'Smugglers', fullName: 'Millennium Falcon: Smugglers Run', land: 'SWGE',
+        group: 'major', llType: 'MP', duration: 15, closeMin: 1440,
+        qtMatch: ['smugglers run', 'millennium falcon'],
+        selloutMin: 1260,
+        waits: [15, 30, 45, 55, 60, 60, 55, 50, 50, 45, 45, 40, 35, 30, 25, 20],
+        leadTimes: [20, 35, 55, 85, 110, 130, 135, 120, 100, 80, 60, 45, 30, 20, 15, 15]
+      },
+      startours: {
+        id: 'startours', name: 'Star Tours', fullName: 'Star Tours', land: 'TOM',
+        group: 'filler', llType: 'MP', duration: 12, closeMin: 1440,
+        qtMatch: ['star tours'],
+        selloutMin: 1320,
+        waits: [10, 15, 25, 35, 40, 40, 35, 35, 35, 30, 30, 25, 20, 15, 15, 10],
+        leadTimes: [15, 20, 30, 45, 60, 65, 60, 50, 40, 30, 25, 20, 15, 15, 15, 15]
+      },
+      buzz: {
+        id: 'buzz', name: 'Buzz', fullName: 'Buzz Lightyear Astro Blasters', land: 'TOM',
+        group: 'filler', llType: 'MP', duration: 10, closeMin: 1440,
+        qtMatch: ['buzz lightyear'],
+        selloutMin: 1320,
+        waits: [10, 15, 25, 35, 35, 35, 35, 35, 30, 30, 25, 25, 20, 15, 15, 10],
+        leadTimes: [15, 20, 30, 45, 55, 60, 55, 45, 35, 30, 25, 20, 15, 15, 15, 15]
+      },
+      roger: {
+        id: 'roger', name: 'Roger Rabbit', fullName: "Roger Rabbit's Car Toon Spin", land: 'TOON',
+        group: 'filler', llType: 'MP', duration: 11, closeMin: 1320,
+        qtMatch: ['roger rabbit'],
+        selloutMin: 1230,
+        waits: [15, 25, 40, 50, 55, 55, 50, 45, 45, 40, 40, 35, 30, 25, 20, 15],
+        leadTimes: [20, 35, 55, 85, 110, 125, 125, 110, 90, 70, 50, 35, 25, 20, 15, 15]
+      },
+      smallworld: {
+        id: 'smallworld', name: 'Small World', fullName: "it's a small world Holiday", land: 'FANT',
+        group: 'filler', llType: 'MP', duration: 16, closeMin: 1440,
+        qtMatch: ['small world'],
+        selloutMin: 1260,
+        waits: [10, 20, 30, 40, 45, 45, 45, 45, 50, 55, 50, 40, 35, 25, 20, 15],
+        leadTimes: [15, 25, 40, 60, 80, 95, 100, 95, 85, 75, 55, 40, 25, 20, 15, 15]
+      },
+      autopia: {
+        id: 'autopia', name: 'Autopia', fullName: 'Autopia', land: 'TOM',
+        group: 'filler', llType: 'MP', duration: 12, closeMin: 1380,
+        qtMatch: ['autopia'],
+        selloutMin: 1320,
+        waits: [10, 15, 25, 30, 35, 35, 35, 30, 30, 25, 25, 20, 15, 15, 10, 10],
+        leadTimes: [15, 20, 25, 35, 45, 50, 45, 40, 30, 25, 20, 15, 15, 15, 15, 15]
+      },
+      pirates: {
+        id: 'pirates', name: 'Pirates', fullName: 'Pirates of the Caribbean', land: 'NOS',
+        group: 'major', llType: 'NONE', duration: 18, closeMin: 1440,
+        qtMatch: ['pirates of the caribbean'],
+        waits: [10, 15, 30, 40, 45, 50, 50, 45, 45, 40, 40, 35, 30, 25, 20, 15]
+      },
+      peterpan: {
+        id: 'peterpan', name: 'Peter Pan', fullName: "Peter Pan's Flight", land: 'FANT',
+        group: 'filler', llType: 'NONE', duration: 6, closeMin: 1440,
+        qtMatch: ['peter pan'],
+        waits: [35, 45, 50, 50, 50, 50, 50, 45, 45, 45, 45, 40, 40, 35, 30, 25]
+      },
+      lunch_west: {
+        id: 'lunch_west', name: 'Lunch (Bengal/Dock)', fullName: 'Lunch · Bengal BBQ / Docking Bay 7', land: 'ADV',
+        group: 'meal', llType: 'NONE', duration: 40, closeMin: 1440, waits: Array(16).fill(8)
+      },
+      dinner_hub: {
+        id: 'dinner_hub', name: 'Dinner & Break', fullName: 'Dinner & Rest Break', land: 'HUB',
+        group: 'meal', llType: 'NONE', duration: 45, closeMin: 1440, waits: Array(16).fill(10)
+      }
+    };
+
+    const MULTI_PASS_RIDE_IDS = Object.values(RIDES)
+      .filter((r) => r.llType === 'MP')
+      .map((r) => r.id);
+
+    const BIG4_MP_IDS = new Set(['indy', 'space', 'haunted', 'matterhorn']);
+
+    const getRide = (id) => RIDES[id] || {
+      id, name: id, fullName: id, land: 'HUB', group: 'filler', llType: 'NONE', duration: 12, closeMin: 1440, waits: Array(16).fill(25)
+    };
+
+    /* ---------- DEFAULT ROUTES (Aligned cleanly with <2h & 2-Hr LL Windows) ---------- */
+    const DEFAULT_DAY_1 = [
+      { uid: 'd1-1', rideId: 'rise', access: 'Standby', targetMin: null, locked: false, priority: true, status: 'pending', note: 'Rope drop sprint · No Multi Pass' },
+      { uid: 'd1-2', rideId: 'indy', access: 'LL', targetMin: null, locked: false, priority: true, status: 'pending', note: 'LL #1 · Scan in unlocks Space' },
+      { uid: 'd1-3', rideId: 'haunted', access: 'Standby', targetMin: null, locked: false, priority: true, status: 'pending', note: 'Morning standby beats 95m spike' },
+      { uid: 'd1-4', rideId: 'space', access: 'LL', targetMin: null, locked: false, priority: true, status: 'pending', note: 'LL #2 · Scan in unlocks Railway' },
+      { uid: 'd1-5', rideId: 'buzz', access: 'Standby', targetMin: null, locked: false, priority: false, status: 'pending', note: 'Tomorrowland filler' },
+      { uid: 'd1-6', rideId: 'startours', access: 'Standby', targetMin: null, locked: false, priority: false, status: 'pending', note: 'Quick 3D filler' },
+      { uid: 'd1-7', rideId: 'runaway', access: 'LL', targetMin: null, locked: false, priority: false, status: 'pending', note: 'LL #3 · Booked at Space scan-in' },
+      { uid: 'd1-8', rideId: 'lunch_west', access: 'Meal', targetMin: 810, locked: true, priority: false, status: 'pending', note: 'Mobile Order lunch after Railway' },
+      { uid: 'd1-9', rideId: 'pirates', access: 'Standby', targetMin: null, locked: false, priority: false, status: 'pending', note: 'No LL · Great afternoon filler' },
+      { uid: 'd1-10', rideId: 'bigthunder', access: 'LL', targetMin: null, locked: false, priority: false, status: 'pending', note: 'LL #4 · Stacked via 2-hr rule' },
+      { uid: 'd1-11', rideId: 'tianas', access: 'Standby', targetMin: null, locked: false, priority: false, status: 'pending', note: 'Late afternoon Bayou cooldown' },
+      { uid: 'd1-12', rideId: 'dinner_hub', access: 'Meal', targetMin: 1050, locked: true, priority: false, status: 'pending', note: 'Early dinner before evening LLs' },
+      { uid: 'd1-13', rideId: 'matterhorn', access: 'LL', targetMin: null, locked: false, priority: false, status: 'pending', note: 'LL #5 · Stacked via 2-hr rule' },
+      { uid: 'd1-14', rideId: 'smugglers', access: 'LL', targetMin: null, locked: false, priority: false, status: 'pending', note: 'LL #6 · Stacked via 2-hr rule' }
+    ];
+
+    const DEFAULT_DAY_2 = [
+      { uid: 'd2-1', rideId: 'rise', access: 'Standby', targetMin: null, locked: false, priority: true, status: 'pending', note: 'Rope drop · Book Space LL at 7:35A' },
+      { uid: 'd2-2', rideId: 'space', access: 'LL', targetMin: null, locked: false, priority: true, status: 'pending', note: 'LL #1 · Scan in unlocks Indy' },
+      { uid: 'd2-3', rideId: 'matterhorn', access: 'Standby', targetMin: null, locked: false, priority: false, status: 'pending', note: 'Short morning east-side line' },
+      { uid: 'd2-4', rideId: 'indy', access: 'LL', targetMin: null, locked: false, priority: true, status: 'pending', note: 'LL #2 · Scan in unlocks Haunted' },
+      { uid: 'd2-5', rideId: 'buzz', access: 'Standby', targetMin: null, locked: false, priority: false, status: 'pending', note: 'Score battle in Tomorrowland' },
+      { uid: 'd2-6', rideId: 'startours', access: 'Standby', targetMin: null, locked: false, priority: false, status: 'pending', note: 'Quick 3D filler' },
+      { uid: 'd2-7', rideId: 'haunted', access: 'LL', targetMin: null, locked: false, priority: true, status: 'pending', note: 'LL #3 · Booked at Indy scan-in' },
+      { uid: 'd2-8', rideId: 'lunch_west', access: 'Meal', targetMin: 810, locked: true, priority: false, status: 'pending', note: 'Mobile Order lunch' },
+      { uid: 'd2-9', rideId: 'pirates', access: 'Standby', targetMin: null, locked: false, priority: false, status: 'pending', note: 'Mid-afternoon boat break' },
+      { uid: 'd2-10', rideId: 'bigthunder', access: 'LL', targetMin: null, locked: false, priority: false, status: 'pending', note: 'LL #4 · Stacked via 2-hr rule' },
+      { uid: 'd2-11', rideId: 'tianas', access: 'Standby', targetMin: null, locked: false, priority: false, status: 'pending', note: 'Late afternoon Bayou run' },
+      { uid: 'd2-12', rideId: 'dinner_hub', access: 'Meal', targetMin: 1050, locked: true, priority: false, status: 'pending', note: 'Early dinner before evening LLs' },
+      { uid: 'd2-13', rideId: 'smugglers', access: 'LL', targetMin: null, locked: false, priority: false, status: 'pending', note: 'LL #5 · Stacked via 2-hr rule' },
+      { uid: 'd2-14', rideId: 'runaway', access: 'LL', targetMin: null, locked: false, priority: false, status: 'pending', note: 'LL #6 · Stacked via 2-hr rule' }
+    ];
+
+    const DEFAULT_BOOKED_LLS = {
+      1: [{ id: 'init-d1-indy', rideId: 'indy', llType: 'MP', bookedAtMin: 465, returnStartMin: 510, returnEndMin: 570 }],
+      2: [{ id: 'init-d2-space', rideId: 'space', llType: 'MP', bookedAtMin: 465, returnStartMin: 510, returnEndMin: 570 }]
+    };
+
+    /* ---------- TIME HELPERS ---------- */
+    function getAnaheimMinute() {
+      try {
+        const now = new Date();
+        const parts = new Intl.DateTimeFormat('en-US', {
+          timeZone: 'America/Los_Angeles',
+          hour: 'numeric',
+          minute: 'numeric',
+          hour12: false
+        }).formatToParts(now);
+        const h = parseInt(parts.find((p) => p.type === 'hour')?.value || '8', 10);
+        const m = parseInt(parts.find((p) => p.type === 'minute')?.value || '0', 10);
+        return (h === 24 ? 0 : h) * 60 + m;
+      } catch {
+        const d = new Date();
+        return d.getHours() * 60 + d.getMinutes();
+      }
+    }
+
+    function formatMin(totalMin, compact = false) {
+      if (typeof totalMin !== 'number' || Number.isNaN(totalMin)) return '--:--';
+      const clamped = ((Math.round(totalMin) % 1440) + 1440) % 1440;
+      const h24 = Math.floor(clamped / 60);
+      const m = clamped % 60;
+      const suffix = h24 >= 12 ? (compact ? 'P' : 'PM') : (compact ? 'A' : 'AM');
+      const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+      return `${h12}:${String(m).padStart(2, '0')}${compact ? suffix : ' ' + suffix}`;
+    }
+
+    function roundTo5(m) {
+      return Math.round(m / 5) * 5;
+    }
+
+    /* ---------- WAIT & LL LEAD-TIME MODEL ---------- */
+    function getModelWaitAtMinute(rideId, minute) {
+      const ride = getRide(rideId);
+      const arr = ride.waits || Array(16).fill(25);
+      const hr = Math.max(0, Math.min(15, (minute - 480) / 60));
+      const lo = Math.floor(hr);
+      const hi = Math.min(15, lo + 1);
+      const frac = hr - lo;
+      return Math.round(arr[lo] + (arr[hi] - arr[lo]) * frac);
+    }
+
+    function getProjectedWaitAtMinute(rideId, targetMin, currentMin, liveData, dataSource) {
+      const ride = getRide(rideId);
+      if (ride.group === 'meal') return 8;
+      const modelAtTarget = getModelWaitAtMinute(rideId, targetMin);
+      if (dataSource !== 'LIVE' || !liveData || !liveData[rideId]) return modelAtTarget;
+      const liveInfo = liveData[rideId];
+      if (!liveInfo.isOpen) return 'DOWN';
+      const liveWait = liveInfo.wait;
+      const diff = Math.abs(targetMin - currentMin);
+      if (diff <= 35) return liveWait;
+      const modelNow = Math.max(10, getModelWaitAtMinute(rideId, currentMin));
+      const ratio = Math.max(0.55, Math.min(1.65, liveWait / modelNow));
+      const weight = Math.max(0, 1 - diff / 240);
+      return Math.round(modelAtTarget * (1 - weight + weight * ratio));
+    }
+
+    function getProjectedLLReturnStart(rideId, bookMin, currentMin, liveData, dataSource) {
+      const ride = getRide(rideId);
+      if (ride.llType !== 'MP' || !ride.leadTimes) return null;
+      if (ride.selloutMin && bookMin > ride.selloutMin) return null;
+      const hr = Math.max(0, Math.min(15, (bookMin - 480) / 60));
+      const lo = Math.floor(hr);
+      const hi = Math.min(15, lo + 1);
+      const frac = hr - lo;
+      let lead = ride.leadTimes[lo] + (ride.leadTimes[hi] - ride.leadTimes[lo]) * frac;
+      if (dataSource === 'LIVE' && liveData && liveData[rideId] && liveData[rideId].isOpen) {
+        const modelNow = Math.max(15, getModelWaitAtMinute(rideId, currentMin));
+        const liveRatio = Math.max(0.7, Math.min(1.4, liveData[rideId].wait / modelNow));
+        lead *= (0.65 + 0.35 * liveRatio);
+      }
+      const start = Math.max(485, roundTo5(bookMin + lead));
+      if (start + 30 > (ride.closeMin || 1440)) return null;
+      return start;
+    }
+
+    function getMaxUnlockTimeForPass(pass) {
+      if (!pass) return 480;
+      const baseBook = Math.max(480, pass.bookedAtMin || 480);
+      return Math.min(pass.returnEndMin, baseBook + 120);
+    }
+
+    /* ---------- LIGHTNING LANE PICKER ENGINE ---------- */
+    function pickBestLLToBookAt({
+      bookMin,
+      candidateStops,
+      heldLLs,
+      usedMultiPassSet,
+      downMap,
+      currentMin,
+      liveData,
+      dataSource,
+      approxArrivalByRideId = null
+    }) {
+      const heldIds = new Set(heldLLs.map((h) => h.rideId));
+      const seen = new Set();
+      let best = null;
+
+      for (const stop of candidateStops) {
+        const rideId = stop.rideId;
+        if (seen.has(rideId)) continue;
+        seen.add(rideId);
+        const ride = getRide(rideId);
+        if (ride.llType !== 'MP') continue;
+        if (heldIds.has(rideId)) continue;
+        if (usedMultiPassSet.has(rideId)) continue;
+        if (downMap[rideId]) continue;
+
+        const retStart = getProjectedLLReturnStart(rideId, bookMin, currentMin, liveData, dataSource);
+        if (retStart === null) continue;
+        const retEnd = retStart + 60;
+        if (retStart > (ride.closeMin || 1440) - 20) continue;
+
+        const projStandby = getProjectedWaitAtMinute(rideId, retStart, currentMin, liveData, dataSource);
+        if (typeof projStandby !== 'number') continue;
+        const waitSaved = Math.max(0, projStandby - 15);
+
+        const leadMin = retStart - bookMin;
+        const selloutUrgency = ride.selloutMin && (ride.selloutMin - bookMin) < 150 ? 25 : 0;
+        const big4Bonus = BIG4_MP_IDS.has(rideId) ? 22 : 0;
+        const priorityBonus = stop.priority ? 18 : 0;
+        const preferLLBonus = stop.access === 'LL' ? 28 : 0;
+        // Fast-churn bonus for short <90m windows (especially morning & evening <=45m)
+        const fastChurnBonus = leadMin <= 45 ? 24 : leadMin <= 90 ? 12 : 0;
+
+        // Avoid stacking overlapping return windows if possible
+        let overlapPenalty = 0;
+        for (const h of heldLLs) {
+          if (Math.abs(h.returnStartMin - retStart) < 35) overlapPenalty += 22;
+        }
+        const lowValuePenalty = projStandby < 25 ? 32 : 0;
+
+        // When simulating a fixed route order, favor rides whose arrival fits [retStart, retStart + 60]
+        let routeFitAdjust = 0;
+        if (approxArrivalByRideId && typeof approxArrivalByRideId[rideId] === 'number') {
+          const approxArr = approxArrivalByRideId[rideId];
+          if (approxArr >= retStart - 35 && approxArr <= retStart + 75) {
+            routeFitAdjust = 45;
+          } else if (approxArr > retStart + 75 || approxArr < retStart - 50) {
+            routeFitAdjust = -85;
+          }
+        }
+
+        const score =
+          waitSaved * 1.15 +
+          selloutUrgency +
+          big4Bonus +
+          priorityBonus +
+          preferLLBonus +
+          fastChurnBonus +
+          routeFitAdjust -
+          overlapPenalty -
+          lowValuePenalty;
+
+        if (!best || score > best.score) {
+          best = { rideId, returnStartMin: retStart, returnEndMin: retEnd, waitSaved, score };
+        }
+      }
+      return best;
+    }
+
+    /* ---------- 5-MIN iOS-STYLE TIME WHEEL PICKER ---------- */
+    const WHEEL_TIMES = [];
+    for (let m = 450; m <= 1410; m += 5) WHEEL_TIMES.push(m); // 7:30 AM to 11:30 PM
+    const WHEEL_ROW_H = 36;
+
+    function TimeWheelPicker({ value, onChange, maxMin = 1410, minMin = 450 }) {
+      const scrollerRef = useRef(null);
+      const timerRef = useRef(null);
+      const isProgrammatic = useRef(false);
+
+      const safeValue = Math.max(minMin, Math.min(maxMin, roundTo5(value)));
+      const selectedIdx = Math.max(0, WHEEL_TIMES.indexOf(safeValue));
+
+      useEffect(() => {
+        const el = scrollerRef.current;
+        if (!el) return;
+        const targetTop = selectedIdx * WHEEL_ROW_H;
+        if (Math.abs(el.scrollTop - targetTop) > 2) {
+          isProgrammatic.current = true;
+          el.scrollTo({ top: targetTop, behavior: 'auto' });
+          setTimeout(() => { isProgrammatic.current = false; }, 120);
+        }
+      }, [selectedIdx]);
+
+      const handleScroll = () => {
+        if (isProgrammatic.current) return;
+        if (timerRef.current) clearTimeout(timerRef.current);
+        timerRef.current = setTimeout(() => {
+          const el = scrollerRef.current;
+          if (!el) return;
+          const idx = Math.max(0, Math.min(WHEEL_TIMES.length - 1, Math.round(el.scrollTop / WHEEL_ROW_H)));
+          const picked = WHEEL_TIMES[idx];
+          const clamped = Math.max(minMin, Math.min(maxMin, picked));
+          const clampedIdx = Math.max(0, WHEEL_TIMES.indexOf(clamped));
+          if (clamped !== picked) {
+            isProgrammatic.current = true;
+            el.scrollTo({ top: clampedIdx * WHEEL_ROW_H, behavior: 'smooth' });
+            setTimeout(() => { isProgrammatic.current = false; }, 220);
+          }
+          if (clamped !== value) onChange(clamped);
+        }, 70);
+      };
+
+      const handleTap = (m, idx) => {
+        if (m > maxMin || m < minMin) return;
+        const el = scrollerRef.current;
+        if (el) el.scrollTo({ top: idx * WHEEL_ROW_H, behavior: 'smooth' });
+        onChange(m);
+      };
+
+      return (
+        <div className="relative h-[108px] bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden select-none">
+          {/* Center highlight band */}
+          <div className="pointer-events-none absolute inset-x-1.5 top-[36px] h-[36px] rounded-lg bg-indigo-50/90 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-700/80 z-0" />
+          <div
+            ref={scrollerRef}
+            onScroll={handleScroll}
+            className="relative z-10 h-full overflow-y-auto no-scrollbar wheel-scroll"
+          >
+            <div style={{ height: WHEEL_ROW_H }} />
+            {WHEEL_TIMES.map((m, idx) => {
+              const disabled = m > maxMin || m < minMin;
+              const isSelected = m === safeValue;
+              return (
+                <div
+                  key={m}
+                  onClick={() => handleTap(m, idx)}
+                  style={{ height: WHEEL_ROW_H }}
+                  className={`wheel-item flex items-center justify-center text-sm transition-colors ${
+                    disabled
+                      ? 'text-slate-300 dark:text-slate-700 line-through cursor-not-allowed'
+                      : isSelected
+                      ? 'text-indigo-700 dark:text-indigo-300 font-bold'
+                      : 'text-slate-500 dark:text-slate-400 font-medium cursor-pointer'
+                  }`}
+                >
+                  {formatMin(m)}
+                </div>
+              );
+            })}
+            <div style={{ height: WHEEL_ROW_H }} />
+          </div>
+        </div>
+      );
+    }
+
+    /* ---------- ERROR BOUNDARY ---------- */
+    class ErrorBoundary extends React.Component {
+      constructor(props) {
+        super(props);
+        this.state = { hasError: false, errorMsg: '' };
+      }
+      static getDerivedStateFromError(error) {
+        return { hasError: true, errorMsg: error?.message || 'Unexpected error' };
+      }
+      render() {
+        if (this.state.hasError) {
+          return (
+            <div className="min-h-screen flex items-center justify-center p-6 bg-slate-50 dark:bg-slate-950">
+              <div className="max-w-sm w-full bg-white dark:bg-slate-900 rounded-2xl p-6 shadow-lg border border-red-200 dark:border-red-900 text-center space-y-3">
+                <div className="text-red-600 font-bold text-base">Optimizer Reset Needed</div>
+                <p className="text-xs text-slate-500 dark:text-slate-400">{this.state.errorMsg}</p>
+                <button
+                  onClick={() => {
+                    try { localStorage.removeItem(STORAGE_KEY); } catch {}
+                    window.location.reload();
+                  }}
+                  className="w-full py-2.5 rounded-xl bg-indigo-600 text-white font-semibold text-sm"
+                >
+                  Reset & Reload
+                </button>
+              </div>
+            </div>
+          );
+        }
+        return this.props.children;
+      }
+    }
+
+    /* ---------- MAIN APPLICATION ---------- */
+    function DisneylandOptimizerApp() {
+      // Load persisted state safely
+      const loadSaved = () => {
+        try {
+          const raw = localStorage.getItem(STORAGE_KEY);
+          if (raw) return JSON.parse(raw);
+          const legacy = localStorage.getItem(LEGACY_STORAGE_KEY);
+          if (legacy) {
+            const p = JSON.parse(legacy);
+            return {
+              darkMode: !!p.darkMode,
+              followMode: !!p.followMode
+            };
+          }
+        } catch {}
+        return {};
+      };
+
+      const saved = useMemo(loadSaved, []);
+
+      const [activeDay, setActiveDay] = useState(saved.activeDay || 1);
+      const [activeTab, setActiveTab] = useState('route');
+      const [mode, setMode] = useState(saved.mode || 'preplan'); // 'preplan' | 'live'
+      const [simMinute, setSimMinute] = useState(saved.simMinute || 480); // 8:00 AM
+      const [anaheimMinute, setAnaheimMinute] = useState(getAnaheimMinute);
+      const [darkMode, setDarkMode] = useState(!!saved.darkMode);
+      const [followMode, setFollowMode] = useState(!!saved.followMode);
+      const [showBookingRows, setShowBookingRows] = useState(true);
+
+      const [routesByDay, setRoutesByDay] = useState(
+        saved.routesByDay || { 1: DEFAULT_DAY_1, 2: DEFAULT_DAY_2 }
+      );
+      const [bookedLLsByDay, setBookedLLsByDay] = useState(
+        saved.bookedLLsByDay || DEFAULT_BOOKED_LLS
+      );
+      const [usedLLRidesByDay, setUsedLLRidesByDay] = useState(
+        saved.usedLLRidesByDay || { 1: [], 2: [] }
+      );
+      const [manualDownOverrides, setManualDownOverrides] = useState(
+        saved.manualDownOverrides || {}
+      );
+
+      // Live wait data
+      const [liveData, setLiveData] = useState({});
+      const [dataSource, setDataSource] = useState('MODEL'); // 'LIVE' | 'MODEL'
+      const [liveLoading, setLiveLoading] = useState(false);
+
+      // UI state
+      const [expandedUid, setExpandedUid] = useState(null);
+      const [toast, setToast] = useState(null);
+      const [undoSnapshot, setUndoSnapshot] = useState(null);
+      const [llModal, setLlModal] = useState(null); // { editId, rideId, returnStartMin, bookedAtMin }
+      const [addStopOpen, setAddStopOpen] = useState(false);
+      const [chartSelectedRides, setChartSelectedRides] = useState(['rise', 'indy', 'space', 'haunted']);
+
+      const rowRefs = useRef({});
+
+      // Sync dark mode class & iOS theme-color
+      useEffect(() => {
+        document.documentElement.classList.toggle('dark', darkMode);
+        const meta = document.getElementById('meta-theme-color');
+        if (meta) meta.setAttribute('content', darkMode ? '#020617' : '#ffffff');
+      }, [darkMode]);
+
+      // Persist state
+      useEffect(() => {
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify({
+            activeDay,
+            mode,
+            simMinute,
+            darkMode,
+            followMode,
+            routesByDay,
+            bookedLLsByDay,
+            usedLLRidesByDay,
+            manualDownOverrides
+          }));
+        } catch {}
+      }, [activeDay, mode, simMinute, darkMode, followMode, routesByDay, bookedLLsByDay, usedLLRidesByDay, manualDownOverrides]);
+
+      // Keep Anaheim clock fresh
+      useEffect(() => {
+        const iv = setInterval(() => setAnaheimMinute(getAnaheimMinute()), 30000);
+        return () => clearInterval(iv);
+      }, []);
+
+      // Fetch live wait times from Queue-Times (Disneyland Park ID 16)
+      const fetchLiveWaits = useCallback(async (silent = false) => {
+        setLiveLoading(true);
+        const targetUrl = 'https://queue-times.com/parks/16/queue_times.json';
+        const endpoints = [
+          `https://api.allorigins.win/raw?url=${encodeURIComponent(targetUrl)}`,
+          `https://corsproxy.io/?${encodeURIComponent(targetUrl)}`
+        ];
+        try {
+          let json = null;
+          for (const ep of endpoints) {
+            try {
+              const res = await fetch(ep, { cache: 'no-store' });
+              if (res.ok) {
+                json = await res.json();
+                break;
+              }
+            } catch {}
+          }
+          if (!json || !Array.isArray(json.lands)) throw new Error('Unavailable');
+          const parsed = {};
+          const allQt = json.lands.flatMap((l) => l.rides || []);
+          Object.values(RIDES).forEach((ride) => {
+            if (!ride.qtMatch) return;
+            const hit = allQt.find((q) =>
+              ride.qtMatch.some((kw) => (q.name || '').toLowerCase().includes(kw))
+            );
+            if (hit) {
+              parsed[ride.id] = {
+                isOpen: !!hit.is_open,
+                wait: typeof hit.wait_time === 'number' ? hit.wait_time : 0
+              };
+            }
+          });
+          setLiveData(parsed);
+          setDataSource('LIVE');
+          if (!silent) showToast('Live Disneyland waits updated');
+        } catch {
+          setDataSource('MODEL');
+          if (!silent) showToast('Using Holiday Model (live feed offline)');
+        } finally {
+          setLiveLoading(false);
+        }
+      }, []);
+
+      useEffect(() => {
+        fetchLiveWaits(true);
+      }, [fetchLiveWaits]);
+
+      const showToast = (msg, duration = 2600) => {
+        setToast(msg);
+        setTimeout(() => setToast((t) => (t === msg ? null : t)), duration);
+      };
+
+      const currentRoute = routesByDay[activeDay] || [];
+      const bookedLLs = bookedLLsByDay[activeDay] || [];
+      const usedLLRides = usedLLRidesByDay[activeDay] || [];
+      const redeemedMultiPassSet = useMemo(() => new Set(usedLLRides), [usedLLRides]);
+
+      const currentMinute = mode === 'preplan' ? simMinute : anaheimMinute;
+
+      // Live down rides merged with manual down overrides
+      const liveDownRides = useMemo(() => {
+        const map = { ...manualDownOverrides };
+        Object.entries(liveData).forEach(([id, info]) => {
+          if (info && !info.isOpen && manualDownOverrides[id] !== false) {
+            map[id] = true;
+          }
+        });
+        return map;
+      }, [liveData, manualDownOverrides]);
+
+      // In Plan (simulation) mode, isolate from live evening waits & live temporary breakdowns
+      const effectiveDataSource = mode === 'preplan' ? 'MODEL' : dataSource;
+      const effectiveDownRides = mode === 'preplan' ? manualDownOverrides : liveDownRides;
+
+      // Active Multi Pass bookings (sorted by bookedAtMin)
+      const activeMultiPasses = useMemo(
+        () =>
+          bookedLLs
+            .filter((b) => (b.llType || getRide(b.rideId).llType) === 'MP')
+            .sort((a, b) => (a.bookedAtMin || 480) - (b.bookedAtMin || 480)),
+        [bookedLLs]
+      );
+
+      const mostRecentMP = activeMultiPasses.length > 0 ? activeMultiPasses[activeMultiPasses.length - 1] : null;
+      const nextRealBookUnlockMin = mostRecentMP
+        ? getMaxUnlockTimeForPass(mostRecentMP)
+        : Math.max(480, currentMinute);
+      const isEligibleToBookNow = currentMinute >= nextRealBookUnlockMin;
+
+      /* ---------- TIMELINE & DECOUPLED LL SIMULATION ENGINE ---------- */
+      const { computedRoute, bookingCues } = useMemo(() => {
+        // Lightweight pass 0: estimate approximate arrival time for each pending ride in current order
+        const approxArrivalByRideId = {};
+        {
+          let estClock = Math.max(480, currentMinute);
+          let estLand = 'HUB';
+          currentRoute.forEach((s) => {
+            if (s.status === 'skipped') return;
+            const r = getRide(s.rideId);
+            const land = s.customLand || r.land;
+            const w = getWalkTime(estLand, land);
+            let arr = estClock + w;
+            if (r.group === 'meal' && s.locked && typeof s.targetMin === 'number') {
+              arr = Math.max(arr, s.targetMin);
+            }
+            if (s.status === 'pending' && approxArrivalByRideId[s.rideId] === undefined) {
+              approxArrivalByRideId[s.rideId] = arr;
+            }
+            if (effectiveDownRides[s.rideId]) {
+              estLand = land;
+              return;
+            }
+            const pw = getProjectedWaitAtMinute(s.rideId, arr, currentMinute, liveData, effectiveDataSource);
+            const effW =
+              r.group === 'meal'
+                ? 8
+                : s.access === 'LL' || s.access === 'Single Pass'
+                ? 15
+                : typeof pw === 'number'
+                ? pw
+                : 30;
+            estClock = arr + effW + (r.duration || 12);
+            estLand = land;
+          });
+        }
+
+        // Virtual Multi Pass wallet for projecting future <2h scan-in & 2-hr rule bookings
+        const virtualHeldMPs = activeMultiPasses.map((p) => ({ ...p, isBooked: true }));
+        const virtualUsedMPs = new Set(redeemedMultiPassSet);
+        let latestMP = virtualHeldMPs.length > 0 ? virtualHeldMPs[virtualHeldMPs.length - 1] : null;
+        let nextBookMin = latestMP ? getMaxUnlockTimeForPass(latestMP) : Math.max(480, currentMinute);
+        let nextTrigger = latestMP ? '2-Hr Rule' : 'Ready Now';
+
+        const cues = [];
+        const plannedCueByRideId = {};
+
+        const flushDueBookings = (upToMin, remainingPendingStops, afterStopUid = null) => {
+          let guard = 0;
+          while (nextBookMin <= upToMin && nextBookMin <= 1320 && guard < 10) {
+            guard++;
+            const bookAt = Math.max(480, nextBookMin);
+            const pick = pickBestLLToBookAt({
+              bookMin: bookAt,
+              candidateStops: remainingPendingStops,
+              heldLLs: virtualHeldMPs,
+              usedMultiPassSet: virtualUsedMPs,
+              downMap: effectiveDownRides,
+              currentMin: currentMinute,
+              liveData,
+              dataSource: effectiveDataSource,
+              approxArrivalByRideId
+            });
+            if (!pick) {
+              if (afterStopUid) {
+                nextBookMin = Math.max(nextBookMin, bookAt + 120);
+                nextTrigger = '2-Hr Rule';
+              }
+              break;
+            }
+
+            const newVirtual = {
+              rideId: pick.rideId,
+              bookedAtMin: bookAt,
+              returnStartMin: pick.returnStartMin,
+              returnEndMin: pick.returnEndMin,
+              waitSaved: pick.waitSaved,
+              trigger: nextTrigger,
+              afterStopUid,
+              isBooked: false
+            };
+            virtualHeldMPs.push(newVirtual);
+            latestMP = newVirtual;
+            cues.push(newVirtual);
+            plannedCueByRideId[pick.rideId] = newVirtual;
+
+            // Next booking unlocks via 2-Hr Rule (or sooner if user scans into this ride!)
+            nextBookMin = Math.min(pick.returnEndMin, Math.max(480, bookAt) + 120);
+            nextTrigger = '2-Hr Rule';
+            afterStopUid = null;
+          }
+        };
+
+        let runningClock = Math.max(480, currentMinute);
+        let prevLandAll = 'HUB';
+        const stopsOut = [];
+
+        for (let i = 0; i < currentRoute.length; i++) {
+          const stop = currentRoute[i];
+          const ride = getRide(stop.rideId);
+          const stopLand = stop.customLand || ride.land;
+          const walkMin = getWalkTime(prevLandAll, stopLand);
+          const isDown = !!effectiveDownRides[stop.rideId];
+          const isMeal = ride.group === 'meal';
+          const remainingPendingFromHere = currentRoute.slice(i).filter((s) => s.status === 'pending');
+
+          let projectedStart = runningClock + walkMin;
+          if (isMeal && stop.locked && typeof stop.targetMin === 'number') {
+            projectedStart = Math.max(projectedStart, stop.targetMin);
+          }
+
+          // Flush any 2-Hr Rule bookings due before arriving at this stop
+          if (stop.status === 'pending') {
+            flushDueBookings(projectedStart, remainingPendingFromHere, null);
+          }
+
+          const isClosed = projectedStart > (ride.closeMin || 1440);
+          const projectedStandby = getProjectedWaitAtMinute(
+            stop.rideId,
+            projectedStart,
+            currentMinute,
+            liveData,
+            effectiveDataSource
+          );
+
+          // Check if we hold a real booked LL or a planned virtual LL for this ride
+          const bookedMatch = bookedLLs.find((b) => b.rideId === stop.rideId);
+          const plannedMatch = !bookedMatch ? plannedCueByRideId[stop.rideId] : null;
+
+          let llStatus = 'NONE'; // 'BOOKED_OK' | 'BOOKED_EARLY' | 'BOOKED_EXP' | 'PLANNED_OK' | 'PLANNED_EARLY' | 'PLANNED_MISS' | 'SP'
+          let effectiveWait = isMeal ? 8 : projectedStandby;
+          let waitForWindowMin = 0;
+          let llWindowInfo = null;
+
+          if (stop.status === 'pending' && !isDown && !isClosed) {
+            if (bookedMatch) {
+              llWindowInfo = bookedMatch;
+              if (projectedStart > bookedMatch.returnEndMin) {
+                llStatus = 'BOOKED_EXP';
+              } else if (projectedStart >= bookedMatch.returnStartMin) {
+                llStatus = 'BOOKED_OK';
+                effectiveWait = 15;
+              } else if (bookedMatch.returnStartMin - projectedStart <= 20) {
+                waitForWindowMin = bookedMatch.returnStartMin - projectedStart;
+                projectedStart = bookedMatch.returnStartMin;
+                llStatus = 'BOOKED_OK';
+                effectiveWait = 15;
+              } else {
+                llStatus = 'BOOKED_EARLY';
+              }
+            } else if (plannedMatch) {
+              llWindowInfo = plannedMatch;
+              if (projectedStart > plannedMatch.returnEndMin) {
+                llStatus = 'PLANNED_MISS';
+              } else if (projectedStart >= plannedMatch.returnStartMin) {
+                llStatus = 'PLANNED_OK';
+                effectiveWait = 15;
+              } else if (plannedMatch.returnStartMin - projectedStart <= 20) {
+                waitForWindowMin = plannedMatch.returnStartMin - projectedStart;
+                projectedStart = plannedMatch.returnStartMin;
+                llStatus = 'PLANNED_OK';
+                effectiveWait = 15;
+              } else {
+                llStatus = 'PLANNED_EARLY';
+              }
+            } else if (stop.access === 'Single Pass' && ride.llType === 'SP') {
+              llStatus = 'SP';
+              effectiveWait = 15;
+            }
+          }
+
+          // If we scanned into our MOST RECENT Multi Pass here, immediately unlock next booking (<2h churn!)
+          if (
+            stop.status === 'pending' &&
+            !isDown &&
+            !isClosed &&
+            (llStatus === 'BOOKED_OK' || llStatus === 'PLANNED_OK') &&
+            ride.llType === 'MP'
+          ) {
+            virtualUsedMPs.add(stop.rideId);
+            const idxHeld = virtualHeldMPs.findIndex((h) => h.rideId === stop.rideId);
+            if (idxHeld !== -1) virtualHeldMPs.splice(idxHeld, 1);
+            if (latestMP && latestMP.rideId === stop.rideId) {
+              nextBookMin = Math.min(nextBookMin, projectedStart);
+              nextTrigger = `At ${ride.name} Scan-In`;
+              flushDueBookings(projectedStart, remainingPendingFromHere.slice(1), stop.uid);
+            }
+          }
+
+          const liveNowWait =
+            liveData[stop.rideId]
+              ? liveData[stop.rideId].isOpen
+                ? liveData[stop.rideId].wait
+                : 'DOWN'
+              : getModelWaitAtMinute(stop.rideId, currentMinute);
+
+          stopsOut.push({
+            ...stop,
+            ride,
+            walkMin,
+            projectedStart,
+            projectedStandby,
+            effectiveWait,
+            liveNowWait,
+            isDown,
+            isClosed,
+            isMeal,
+            llStatus,
+            llWindowInfo,
+            waitForWindowMin
+          });
+
+          if (stop.status !== 'skipped') {
+            const waitForClock = isDown || isClosed ? 0 : typeof effectiveWait === 'number' ? effectiveWait : 0;
+            const rideDur = isDown || isClosed ? 0 : ride.duration || 12;
+            const endMin = projectedStart + waitForClock + rideDur;
+            runningClock = endMin;
+            if (stop.status === 'pending') {
+              flushDueBookings(endMin, remainingPendingFromHere.slice(1), null);
+            }
+            prevLandAll = stopLand;
+          }
+        }
+
+        return { computedRoute: stopsOut, bookingCues: cues };
+      }, [
+        currentRoute,
+        currentMinute,
+        effectiveDownRides,
+        liveData,
+        effectiveDataSource,
+        bookedLLs,
+        activeMultiPasses,
+        redeemedMultiPassSet
+      ]);
+
+      /* ---------- RE-OPTIMIZER ENGINE (Protects Booked/Stacked LLs & Meals) ---------- */
+      const runReoptimizer = useCallback(
+        (routeOverride = null, downOverrideMap = null, bookedLLsOverride = null) => {
+          const baseRoute = Array.isArray(routeOverride) ? routeOverride : currentRoute;
+          const activeDownMap = downOverrideMap || effectiveDownRides;
+          const activeBookedList = Array.isArray(bookedLLsOverride) ? bookedLLsOverride : bookedLLs;
+
+          const doneOrSkipped = baseRoute.filter((s) => s.status !== 'pending');
+          const pending = baseRoute.filter((s) => s.status === 'pending');
+          if (pending.length <= 1) {
+            showToast('Nothing left to optimize');
+            return;
+          }
+
+          // Compute baseline total wait for savings badge
+          const baselineWait = computedRoute
+            .filter((s) => s.status === 'pending' && !s.isMeal && typeof s.effectiveWait === 'number')
+            .reduce((acc, s) => acc + s.effectiveWait + s.walkMin, 0);
+
+          const pool = pending.map((s) => ({ ...s }));
+          const pinned = pool.filter((s) => s.locked && getRide(s.rideId).group !== 'meal');
+          const meals = pool.filter((s) => getRide(s.rideId).group === 'meal');
+          const flexible = pool.filter((s) => !s.locked && getRide(s.rideId).group !== 'meal');
+
+          // Ensure any booked LL ride is in the pending pool
+          const allPendingRideIds = new Set(pool.map((s) => s.rideId));
+          activeBookedList.forEach((b) => {
+            if (!allPendingRideIds.has(b.rideId) && !redeemedMultiPassSet.has(b.rideId)) {
+              flexible.push({
+                uid: `ll-auto-${b.rideId}-${Date.now()}`,
+                rideId: b.rideId,
+                access: b.llType === 'SP' ? 'Single Pass' : 'LL',
+                targetMin: null,
+                locked: false,
+                priority: true,
+                status: 'pending',
+                note: 'Booked Lightning Lane'
+              });
+              allPendingRideIds.add(b.rideId);
+            }
+          });
+
+          const heldMPs = activeBookedList
+            .filter((b) => (b.llType || getRide(b.rideId).llType) === 'MP')
+            .sort((a, b) => (a.bookedAtMin || 480) - (b.bookedAtMin || 480))
+            .map((b) => ({ ...b, isBooked: true }));
+          const usedMPs = new Set(redeemedMultiPassSet);
+          let latestMP = heldMPs.length > 0 ? heldMPs[heldMPs.length - 1] : null;
+          let nextBookMin = latestMP ? getMaxUnlockTimeForPass(latestMP) : Math.max(480, currentMinute);
+
+          const ordered = [];
+          let clock = Math.max(480, currentMinute);
+          let curLand = doneOrSkipped.length
+            ? getRide(doneOrSkipped[doneOrSkipped.length - 1].rideId).land
+            : 'HUB';
+          let newTotalCost = 0;
+
+          const flushOptBookings = (upToMin) => {
+            let g = 0;
+            while (nextBookMin <= upToMin && nextBookMin <= 1320 && g < 8) {
+              g++;
+              const bookAt = Math.max(480, nextBookMin);
+              const pick = pickBestLLToBookAt({
+                bookMin: bookAt,
+                candidateStops: flexible,
+                heldLLs: heldMPs,
+                usedMultiPassSet: usedMPs,
+                downMap: activeDownMap,
+                currentMin: currentMinute,
+                liveData,
+                dataSource: effectiveDataSource
+              });
+              if (!pick) break;
+              const v = {
+                rideId: pick.rideId,
+                bookedAtMin: bookAt,
+                returnStartMin: pick.returnStartMin,
+                returnEndMin: pick.returnEndMin,
+                isBooked: false
+              };
+              heldMPs.push(v);
+              latestMP = v;
+              nextBookMin = Math.min(v.returnEndMin, Math.max(480, bookAt) + 120);
+            }
+          };
+
+          // Keep locked non-meal rides (like rope-drop pins) at the front in their relative order
+          pinned.forEach((p) => {
+            const ride = getRide(p.rideId);
+            const w = getWalkTime(curLand, ride.land);
+            const arr = clock + w;
+            flushOptBookings(arr);
+            const pw = getProjectedWaitAtMinute(p.rideId, arr, currentMinute, liveData, effectiveDataSource);
+            const mpIdx = heldMPs.findIndex((h) => h.rideId === p.rideId && arr >= h.returnStartMin - 20 && arr <= h.returnEndMin);
+            let effW = typeof pw === 'number' ? pw : 30;
+            let startMin = arr;
+            if (mpIdx !== -1) {
+              const h = heldMPs[mpIdx];
+              startMin = Math.max(arr, h.returnStartMin);
+              effW = 15;
+              usedMPs.add(p.rideId);
+              heldMPs.splice(mpIdx, 1);
+              if (latestMP && latestMP.rideId === p.rideId) {
+                nextBookMin = Math.min(nextBookMin, startMin);
+                flushOptBookings(startMin);
+              }
+            }
+            ordered.push({ ...p, access: mpIdx !== -1 ? 'LL' : p.access });
+            newTotalCost += effW + w;
+            clock = startMin + effW + (ride.duration || 12);
+            curLand = ride.land;
+          });
+
+          let safety = 0;
+          while ((flexible.length > 0 || meals.length > 0) && safety < 40) {
+            safety++;
+            flushOptBookings(clock);
+
+            // 1. Check for any open (or opening within 15m) held Lightning Lane BEFORE meals so meals never expire LLs
+            let urgentLLIdx = -1;
+            let urgentEnd = Infinity;
+            for (let i = 0; i < flexible.length; i++) {
+              const s = flexible[i];
+              if (activeDownMap[s.rideId]) continue;
+              const h = heldMPs.find((x) => x.rideId === s.rideId);
+              if (!h) continue;
+              const w = getWalkTime(curLand, getRide(s.rideId).land);
+              const arr = clock + w;
+              if (arr >= h.returnStartMin - 15 && arr <= h.returnEndMin) {
+                if (h.returnEndMin < urgentEnd) {
+                  urgentEnd = h.returnEndMin;
+                  urgentLLIdx = i;
+                }
+              }
+            }
+
+            // 2. Check if a locked meal is due now (and won't expire an urgent LL)
+            const dueMealIdx = meals.findIndex((m) => {
+              const target = typeof m.targetMin === 'number' ? m.targetMin : 780;
+              return clock >= target - 15;
+            });
+
+            if (dueMealIdx !== -1 && (urgentLLIdx === -1 || clock + 55 <= urgentEnd)) {
+              const m = meals.splice(dueMealIdx, 1)[0];
+              const ride = getRide(m.rideId);
+              const w = getWalkTime(curLand, ride.land);
+              const start = Math.max(clock + w, m.targetMin || clock + w);
+              ordered.push(m);
+              clock = start + 8 + (ride.duration || 40);
+              curLand = ride.land;
+              continue;
+            }
+
+            if (urgentLLIdx !== -1) {
+              const s = flexible.splice(urgentLLIdx, 1)[0];
+              const ride = getRide(s.rideId);
+              const w = getWalkTime(curLand, ride.land);
+              const hIdx = heldMPs.findIndex((x) => x.rideId === s.rideId);
+              const h = heldMPs[hIdx];
+              const start = Math.max(clock + w, h.returnStartMin);
+              ordered.push({ ...s, access: 'LL' });
+              newTotalCost += 15 + w;
+              usedMPs.add(s.rideId);
+              heldMPs.splice(hIdx, 1);
+              if (latestMP && latestMP.rideId === s.rideId) {
+                nextBookMin = Math.min(nextBookMin, start);
+                flushOptBookings(start);
+              }
+              clock = start + 15 + (ride.duration || 12);
+              curLand = ride.land;
+              continue;
+            }
+
+            if (flexible.length === 0) {
+              // Only future meals remain
+              const m = meals.shift();
+              ordered.push(m);
+              const ride = getRide(m.rideId);
+              const w = getWalkTime(curLand, ride.land);
+              clock = Math.max(clock + w, m.targetMin || clock + w) + 8 + (ride.duration || 40);
+              curLand = ride.land;
+              continue;
+            }
+
+            // 3. Pick best standby filler ride while protecting upcoming held LL windows
+            const nextUpcomingLL = heldMPs
+              .filter((h) => h.returnEndMin > clock)
+              .sort((a, b) => a.returnEndMin - b.returnEndMin)[0];
+
+            let bestIdx = 0;
+            let bestScore = Infinity;
+
+            for (let i = 0; i < flexible.length; i++) {
+              const s = flexible[i];
+              const ride = getRide(s.rideId);
+              const w = getWalkTime(curLand, ride.land);
+              const arr = clock + w;
+              const isDown = !!activeDownMap[s.rideId];
+              const hasFutureLL = heldMPs.some((h) => h.rideId === s.rideId);
+
+              const pw = getProjectedWaitAtMinute(s.rideId, arr, currentMinute, liveData, effectiveDataSource);
+              const standbyWait = typeof pw === 'number' ? pw : 35;
+              const dur = ride.duration || 12;
+
+              // Strongly avoid riding a ride in standby if we ALREADY hold an LL for it!
+              const wasteLLPenalty = hasFutureLL ? 260 : 0;
+              // Strongly avoid picking a ride whose standby wait would expire our next LL!
+              const expireLLPenalty =
+                nextUpcomingLL && arr + standbyWait + dur + 10 > nextUpcomingLL.returnEndMin ? 220 : 0;
+              const downPenalty = isDown ? 300 : 0;
+              // Rope-drop bonus for Rise & Haunted early in the morning
+              const morningBonus =
+                clock < 570 && s.rideId === 'rise'
+                  ? -45
+                  : clock < 610 && s.rideId === 'haunted'
+                  ? -28
+                  : 0;
+              const priorityBonus = s.priority ? -12 : 0;
+
+              const score = standbyWait + w * 2.2 + wasteLLPenalty + expireLLPenalty + downPenalty + morningBonus + priorityBonus;
+              if (score < bestScore) {
+                bestScore = score;
+                bestIdx = i;
+              }
+            }
+
+            const chosen = flexible.splice(bestIdx, 1)[0];
+            const ride = getRide(chosen.rideId);
+            const w = getWalkTime(curLand, ride.land);
+            const arr = clock + w;
+            const pw = getProjectedWaitAtMinute(chosen.rideId, arr, currentMinute, liveData, effectiveDataSource);
+            const waitM = activeDownMap[chosen.rideId] ? 0 : typeof pw === 'number' ? pw : 30;
+            ordered.push({ ...chosen, access: chosen.access === 'Single Pass' ? 'Single Pass' : 'Standby' });
+            newTotalCost += waitM + w;
+            clock = arr + waitM + (activeDownMap[chosen.rideId] ? 0 : ride.duration || 12);
+            curLand = ride.land;
+          }
+
+          const newRoute = [...doneOrSkipped, ...ordered];
+          setUndoSnapshot({ day: activeDay, route: baseRoute });
+          setRoutesByDay((prev) => ({ ...prev, [activeDay]: newRoute }));
+
+          const savedMins = Math.max(0, Math.round(baselineWait - newTotalCost));
+          showToast(
+            savedMins >= 5
+              ? `Optimized ${ordered.length} stops · ~${savedMins}m saved`
+              : `Optimized ${ordered.length} stops around LL windows`
+          );
+        },
+        [currentRoute, effectiveDownRides, bookedLLs, activeDay, currentMinute, liveData, effectiveDataSource, computedRoute, redeemedMultiPassSet]
+      );
+
+      /* ---------- STOP & LL ACTIONS ---------- */
+      const updateStop = (uid, patch) => {
+        setRoutesByDay((prev) => ({
+          ...prev,
+          [activeDay]: (prev[activeDay] || []).map((s) => (s.uid === uid ? { ...s, ...patch } : s))
+        }));
+      };
+
+      const moveStop = (uid, dir) => {
+        setRoutesByDay((prev) => {
+          const list = [...(prev[activeDay] || [])];
+          const idx = list.findIndex((s) => s.uid === uid);
+          const next = idx + dir;
+          if (idx < 0 || next < 0 || next >= list.length) return prev;
+          [list[idx], list[next]] = [list[next], list[idx]];
+          return { ...prev, [activeDay]: list };
+        });
+      };
+
+      const removeStop = (uid) => {
+        setRoutesByDay((prev) => ({
+          ...prev,
+          [activeDay]: (prev[activeDay] || []).filter((s) => s.uid !== uid)
+        }));
+        setExpandedUid(null);
+      };
+
+      const scanInPass = (pass) => {
+        if (!pass) return;
+        const ride = getRide(pass.rideId);
+        // Remove from bookedLLs
+        setBookedLLsByDay((prev) => ({
+          ...prev,
+          [activeDay]: (prev[activeDay] || []).filter((b) => b.id !== pass.id)
+        }));
+        // Mark ride redeemed for today (1x/ride/day rule) if Multi Pass
+        if ((pass.llType || ride.llType) === 'MP') {
+          setUsedLLRidesByDay((prev) => {
+            const cur = prev[activeDay] || [];
+            return cur.includes(pass.rideId) ? prev : { ...prev, [activeDay]: [...cur, pass.rideId] };
+          });
+        }
+        showToast(`Scanned into ${ride.name} · Next LL unlocked!`);
+      };
+
+      const clearBookedPass = (passId) => {
+        setBookedLLsByDay((prev) => ({
+          ...prev,
+          [activeDay]: (prev[activeDay] || []).filter((b) => b.id !== passId)
+        }));
+        showToast('Cleared Lightning Lane');
+      };
+
+      const openLLModal = (prefill = {}) => {
+        const rideId = prefill.rideId || MULTI_PASS_RIDE_IDS.find((id) => !redeemedMultiPassSet.has(id)) || 'space';
+        const bookedAt = roundTo5(prefill.bookedAtMin ?? Math.max(480, currentMinute));
+        const projRet =
+          prefill.returnStartMin ??
+          getProjectedLLReturnStart(rideId, bookedAt, currentMinute, liveData, effectiveDataSource) ??
+          bookedAt + 60;
+        const clampedBooked = Math.min(bookedAt, projRet);
+        setLlModal({
+          editId: prefill.editId || null,
+          rideId,
+          returnStartMin: roundTo5(projRet),
+          bookedAtMin: roundTo5(clampedBooked)
+        });
+      };
+
+      const saveLLModal = (andReoptimize = false) => {
+        if (!llModal) return;
+        const ride = getRide(llModal.rideId);
+        const llType = ride.llType === 'SP' ? 'SP' : 'MP';
+        const safeBooked = Math.min(llModal.bookedAtMin, llModal.returnStartMin);
+        const newEntry = {
+          id: llModal.editId || `ll-${Date.now()}`,
+          rideId: llModal.rideId,
+          llType,
+          bookedAtMin: safeBooked,
+          returnStartMin: llModal.returnStartMin,
+          returnEndMin: llModal.returnStartMin + 60
+        };
+
+        let nextBooked = [...bookedLLs];
+        if (llModal.editId) {
+          nextBooked = nextBooked.map((b) => (b.id === llModal.editId ? newEntry : b));
+        } else {
+          // Replace any existing pass for the same ride
+          nextBooked = nextBooked.filter((b) => b.rideId !== llModal.rideId);
+          nextBooked.push(newEntry);
+        }
+
+        setBookedLLsByDay((prev) => ({ ...prev, [activeDay]: nextBooked }));
+        setLlModal(null);
+
+        if (andReoptimize) {
+          runReoptimizer(currentRoute, effectiveDownRides, nextBooked);
+        } else {
+          showToast(`Logged ${ride.name} LL (${formatMin(newEntry.returnStartMin, true)}–${formatMin(newEntry.returnEndMin, true)})`);
+        }
+      };
+
+      /* ---------- INTERLEAVE ROUTE STOPS & INLINE BOOKING CUES ---------- */
+      const timelineItems = useMemo(() => {
+        if (!showBookingRows) return computedRoute.map((s) => ({ type: 'stop', data: s }));
+        const items = [];
+        const attachedCueIds = new Set();
+
+        // First collect scan-in cues attached directly after a specific stop
+        const afterStopMap = {};
+        bookingCues.forEach((c, idx) => {
+          if (c.afterStopUid) {
+            if (!afterStopMap[c.afterStopUid]) afterStopMap[c.afterStopUid] = [];
+            afterStopMap[c.afterStopUid].push({ ...c, _idx: idx });
+            attachedCueIds.add(idx);
+          }
+        });
+
+        const floatingCues = bookingCues
+          .map((c, idx) => ({ ...c, _idx: idx }))
+          .filter((c) => !attachedCueIds.has(c._idx))
+          .sort((a, b) => a.bookedAtMin - b.bookedAtMin);
+
+        let fPtr = 0;
+        computedRoute.forEach((stop) => {
+          while (fPtr < floatingCues.length && floatingCues[fPtr].bookedAtMin <= stop.projectedStart) {
+            items.push({ type: 'cue', data: floatingCues[fPtr] });
+            fPtr++;
+          }
+          items.push({ type: 'stop', data: stop });
+          if (afterStopMap[stop.uid]) {
+            afterStopMap[stop.uid].forEach((c) => items.push({ type: 'cue', data: c }));
+          }
+        });
+
+        while (fPtr < floatingCues.length) {
+          items.push({ type: 'cue', data: floatingCues[fPtr] });
+          fPtr++;
+        }
+
+        return items;
+      }, [computedRoute, bookingCues, showBookingRows]);
+
+      /* ---------- WAIT PILL COLOR HELPER ---------- */
+      const waitPillClass = (w) => {
+        if (w === 'DOWN') return 'bg-red-600 text-white';
+        if (w === 'Meal') return 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300';
+        if (typeof w !== 'number') return 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300';
+        if (w <= 20) return 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300';
+        if (w <= 50) return 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300';
+        return 'bg-rose-100 text-rose-800 dark:bg-rose-900/40 dark:text-rose-300';
+      };
+
+      const nextSuggestedCue = bookingCues[0] || null;
+
+      return (
+        <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 pb-24">
+          {/* ================= STICKY TOP HEADER (Unfrosted Solid Surface) ================= */}
+          <header className="sticky top-0 z-30 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 safe-top shadow-sm">
+            {/* Row 1: Brand + Controls */}
+            <div className="px-3.5 pt-1 pb-2 flex items-center justify-between gap-2">
+              <div className="flex items-baseline gap-2 min-w-0">
+                <h1 className="text-base font-extrabold tracking-tight text-indigo-600 dark:text-indigo-400 truncate">
+                  DL Optimizer
+                </h1>
+                <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                  {formatMin(anaheimMinute)} PT
+                </span>
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  onClick={() => setFollowMode((f) => !f)}
+                  className={`flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-semibold border transition ${
+                    followMode
+                      ? 'bg-sky-500 text-white border-sky-500'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  <Icons.Eye size={13} />
+                  <span>{followMode ? 'Follow' : 'Edit'}</span>
+                </button>
+
+                <button
+                  onClick={() => fetchLiveWaits(false)}
+                  disabled={liveLoading}
+                  className={`flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-bold border transition ${
+                    dataSource === 'LIVE'
+                      ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  <Icons.Refresh size={12} className={liveLoading ? 'animate-spin' : ''} />
+                  <span>{dataSource === 'LIVE' ? 'LIVE' : 'MODEL'}</span>
+                </button>
+
+                <button
+                  onClick={() => setDarkMode((d) => !d)}
+                  aria-label="Toggle dark mode"
+                  className="p-1.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700"
+                >
+                  {darkMode ? <Icons.Sun size={14} /> : <Icons.Moon size={14} />}
+                </button>
+              </div>
+            </div>
+
+            {/* Row 2: Day Tabs + Plan/Live Mode Toggle */}
+            <div className="px-3.5 pb-2.5 flex items-center justify-between gap-2">
+              <div className="flex flex-1 bg-slate-100 dark:bg-slate-800 p-0.5 rounded-xl">
+                {[
+                  { d: 1, label: 'Day 1 (Rise→West)' },
+                  { d: 2, label: 'Day 2 (Rise→East)' }
+                ].map(({ d, label }) => (
+                  <button
+                    key={d}
+                    onClick={() => { setActiveDay(d); setExpandedUid(null); }}
+                    className={`flex-1 py-1.5 px-2 rounded-lg text-xs font-bold transition truncate ${
+                      activeDay === d
+                        ? 'bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-sm'
+                        : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex bg-slate-100 dark:bg-slate-800 p-0.5 rounded-xl shrink-0">
+                <button
+                  onClick={() => setMode('preplan')}
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition ${
+                    mode === 'preplan'
+                      ? 'bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-sm'
+                      : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  Plan
+                </button>
+                <button
+                  onClick={() => setMode('live')}
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition ${
+                    mode === 'live'
+                      ? 'bg-white dark:bg-slate-900 text-emerald-600 dark:text-emerald-400 shadow-sm'
+                      : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  Live
+                </button>
+              </div>
+            </div>
+
+            {/* Row 3 (Plan Mode Only): Sim Time Slider */}
+            {mode === 'preplan' && (
+              <div className="px-3.5 pb-2 flex items-center gap-2.5 border-t border-slate-100 dark:border-slate-800 pt-1.5">
+                <div className="flex items-center gap-1 text-xs font-semibold text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                  <Icons.Clock size={13} className="text-indigo-500" />
+                  <span>Sim: {formatMin(simMinute)}</span>
+                </div>
+                <input
+                  type="range"
+                  min={480}
+                  max={1320}
+                  step={15}
+                  value={simMinute}
+                  onChange={(e) => setSimMinute(Number(e.target.value))}
+                  className="flex-1 accent-indigo-600 h-1.5 bg-slate-200 dark:bg-slate-700 rounded-lg"
+                />
+              </div>
+            )}
+
+            {/* Row 4: Active Lightning Lane Banner */}
+            <div className="px-3.5 py-2 bg-indigo-50/70 dark:bg-indigo-950/40 border-t border-indigo-100 dark:border-indigo-900/60 flex items-center justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                {mostRecentMP ? (
+                  <button
+                    onClick={() => openLLModal({
+                      editId: mostRecentMP.id,
+                      rideId: mostRecentMP.rideId,
+                      returnStartMin: mostRecentMP.returnStartMin,
+                      bookedAtMin: mostRecentMP.bookedAtMin
+                    })}
+                    className="flex items-center gap-1 text-left text-xs font-bold text-indigo-950 dark:text-indigo-100 truncate"
+                  >
+                    <span className="text-amber-500">⚡</span>
+                    <span className="truncate">
+                      LL: {getRide(mostRecentMP.rideId).name} @ {formatMin(mostRecentMP.returnStartMin, true)}–{formatMin(mostRecentMP.returnEndMin, true)}
+                    </span>
+                    <Icons.Edit size={11} className="text-indigo-400 shrink-0" />
+                  </button>
+                ) : (
+                  <div className="text-xs font-bold text-indigo-950 dark:text-indigo-100">
+                    ⚡ No Active LL Logged
+                  </div>
+                )}
+
+                <div className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-300 truncate mt-0.5">
+                  {isEligibleToBookNow ? (
+                    nextSuggestedCue ? (
+                      `Ready now → Book ${getRide(nextSuggestedCue.rideId).name} (~${formatMin(nextSuggestedCue.returnStartMin, true)})`
+                    ) : (
+                      'Ready to book next LL now!'
+                    )
+                  ) : (
+                    `Next LL: Scan In (<2h) or ${formatMin(nextRealBookUnlockMin, true)} (${Math.max(1, nextRealBookUnlockMin - currentMinute)}m)`
+                  )}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                {mostRecentMP && (
+                  <button
+                    onClick={() => scanInPass(mostRecentMP)}
+                    className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm"
+                  >
+                    Scan In
+                  </button>
+                )}
+                <button
+                  onClick={() => openLLModal(nextSuggestedCue ? {
+                    rideId: nextSuggestedCue.rideId,
+                    returnStartMin: nextSuggestedCue.returnStartMin,
+                    bookedAtMin: Math.max(480, currentMinute)
+                  } : {})}
+                  className="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-sm"
+                >
+                  + Log LL
+                </button>
+              </div>
+            </div>
+
+            {/* Undo Banner (after Re-Optimize) */}
+            {undoSnapshot && undoSnapshot.day === activeDay && (
+              <div className="px-3.5 py-1.5 bg-emerald-600 text-white flex items-center justify-between text-xs font-semibold">
+                <span>Route optimized around your LL windows</span>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => {
+                      setRoutesByDay((prev) => ({ ...prev, [activeDay]: undoSnapshot.route }));
+                      setUndoSnapshot(null);
+                      showToast('Restored previous order');
+                    }}
+                    className="flex items-center gap-1 px-2 py-0.5 rounded bg-white/20 hover:bg-white/30 font-bold"
+                  >
+                    <Icons.Undo size={12} /> Undo
+                  </button>
+                  <button onClick={() => setUndoSnapshot(null)} className="p-0.5 opacity-80">
+                    <Icons.X size={14} />
+                  </button>
+                </div>
+              </div>
+            )}
+          </header>
+
+          {/* ================= MAIN CONTENT BY TAB ================= */}
+          <main className="flex-1">
+            {/* ---------- TAB 1: ROUTE ---------- */}
+            {activeTab === 'route' && (
+              <div>
+                {/* Column Headers */}
+                <div className="px-3 py-2 bg-slate-100/90 dark:bg-slate-900/90 border-b border-slate-200 dark:border-slate-800 flex items-center text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  <div className="w-[64px] shrink-0">Time</div>
+                  <div className="flex-1 flex items-center gap-1.5">
+                    <span>Stop</span>
+                    <button
+                      onClick={() => setShowBookingRows((s) => !s)}
+                      className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-bold transition ${
+                        showBookingRows
+                          ? 'bg-indigo-100 text-indigo-700 dark:bg-indigo-900/60 dark:text-indigo-300'
+                          : 'bg-slate-200 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
+                      }`}
+                    >
+                      <span>⚡</span>
+                      <span>{bookingCues.length}</span>
+                    </button>
+                  </div>
+                  <div className="w-[46px] text-center shrink-0">Walk</div>
+                  <div className="w-[68px] text-center shrink-0">Pass</div>
+                  <div className="w-[62px] text-right shrink-0">Est / Now</div>
+                </div>
+
+                {/* Timeline Rows */}
+                <div className="divide-y divide-slate-200/80 dark:divide-slate-800/80">
+                  {timelineItems.map((item, idx) => {
+                    if (item.type === 'cue') {
+                      const c = item.data;
+                      const ride = getRide(c.rideId);
+                      const isScanIn = !!c.afterStopUid;
+                      const isReadyNow = c.trigger === 'Ready Now';
+                      return (
+                        <div
+                          key={`cue-${c.rideId}-${c.bookedAtMin}-${idx}`}
+                          className={`px-3 py-2 flex items-center justify-between gap-2 border-l-4 ${
+                            isScanIn
+                              ? 'bg-emerald-50/85 dark:bg-emerald-950/30 border-emerald-500'
+                              : isReadyNow
+                              ? 'bg-amber-50/90 dark:bg-amber-950/30 border-amber-500'
+                              : 'bg-indigo-50/60 dark:bg-indigo-950/25 border-indigo-400'
+                          }`}
+                        >
+                          <div className="w-[60px] shrink-0">
+                            <div className={`text-xs font-extrabold ${isScanIn ? 'text-emerald-700 dark:text-emerald-300' : isReadyNow ? 'text-amber-700 dark:text-amber-300' : 'text-indigo-700 dark:text-indigo-300'}`}>
+                              {formatMin(c.bookedAtMin, true)}
+                            </div>
+                            <div className="text-[9px] font-bold uppercase tracking-tight text-slate-500 dark:text-slate-400">
+                              {isScanIn ? 'In LL Line' : 'Book LL'}
+                            </div>
+                          </div>
+
+                          <div className="flex-1 min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                                ⚡ Book {ride.name} LL
+                              </span>
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                  isScanIn
+                                    ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/60 dark:text-emerald-200'
+                                    : isReadyNow
+                                    ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/60 dark:text-amber-200'
+                                    : 'bg-indigo-100 text-indigo-700 dark:bg-indigo-900/60 dark:text-indigo-200'
+                                }`}
+                              >
+                                {c.trigger}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-slate-600 dark:text-slate-400 truncate mt-0.5">
+                              Est. window {formatMin(c.returnStartMin, true)}–{formatMin(c.returnEndMin, true)} · saves ~{c.waitSaved}m
+                            </div>
+                          </div>
+
+                          <button
+                            onClick={() => openLLModal({
+                              rideId: c.rideId,
+                              returnStartMin: c.returnStartMin,
+                              bookedAtMin: c.bookedAtMin
+                            })}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-bold text-white shadow-sm shrink-0 ${
+                              isScanIn
+                                ? 'bg-emerald-600 hover:bg-emerald-700'
+                                : isReadyNow
+                                ? 'bg-amber-600 hover:bg-amber-700'
+                                : 'bg-indigo-600 hover:bg-indigo-700'
+                            }`}
+                          >
+                            Log
+                          </button>
+                        </div>
+                      );
+                    }
+
+                    const s = item.data;
+                    const stopNum = computedRoute.findIndex((x) => x.uid === s.uid) + 1;
+                    const isExpanded = expandedUid === s.uid;
+                    const isDone = s.status === 'done';
+                    const isSkipped = s.status === 'skipped';
+
+                    // Pass badge text & styling
+                    let passLabel = s.isMeal ? 'Meal' : s.access === 'Single Pass' ? 'Single' : 'Standby';
+                    let passCls = s.isMeal
+                      ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'
+                      : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300';
+
+                    if (s.llStatus === 'BOOKED_OK') {
+                      passLabel = 'LL ✓';
+                      passCls = 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-300';
+                    } else if (s.llStatus === 'PLANNED_OK') {
+                      passLabel = 'LL Plan';
+                      passCls = 'bg-indigo-100 text-indigo-700 dark:bg-indigo-900/50 dark:text-indigo-300';
+                    } else if (s.llStatus === 'BOOKED_EXP') {
+                      passLabel = 'LL EXP';
+                      passCls = 'bg-rose-100 text-rose-700 dark:bg-rose-900/50 dark:text-rose-300';
+                    } else if (s.llStatus === 'PLANNED_MISS') {
+                      passLabel = 'LL MISS';
+                      passCls = 'bg-rose-100 text-rose-700 dark:bg-rose-900/50 dark:text-rose-300';
+                    } else if (s.llStatus === 'BOOKED_EARLY' || s.llStatus === 'PLANNED_EARLY') {
+                      passLabel = 'LL EARLY';
+                      passCls = 'bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300';
+                    } else if (s.llStatus === 'SP') {
+                      passLabel = 'SP ✓';
+                      passCls = 'bg-amber-200 text-amber-900 dark:bg-amber-900/60 dark:text-amber-200';
+                    }
+
+                    // Subtitle line
+                    let subtitle = s.note;
+                    let subCls = 'text-slate-500 dark:text-slate-400';
+                    if (s.llWindowInfo) {
+                      if (s.llStatus === 'BOOKED_OK') {
+                        subtitle = `LL ${formatMin(s.llWindowInfo.returnStartMin, true)}–${formatMin(s.llWindowInfo.returnEndMin, true)}`;
+                        subCls = 'text-emerald-700 dark:text-emerald-400 font-semibold';
+                      } else if (s.llStatus === 'PLANNED_OK') {
+                        subtitle = `Book @ ${formatMin(s.llWindowInfo.bookedAtMin, true)} → ${formatMin(s.llWindowInfo.returnStartMin, true)}`;
+                        subCls = 'text-indigo-600 dark:text-indigo-400 font-semibold';
+                      } else if (s.llStatus === 'BOOKED_EXP' || s.llStatus === 'PLANNED_MISS') {
+                        subtitle = `Window ${formatMin(s.llWindowInfo.returnStartMin, true)}–${formatMin(s.llWindowInfo.returnEndMin, true)} missed`;
+                        subCls = 'text-rose-600 dark:text-rose-400 font-semibold';
+                      } else if (s.llStatus === 'BOOKED_EARLY' || s.llStatus === 'PLANNED_EARLY') {
+                        subtitle = `Window opens ${formatMin(s.llWindowInfo.returnStartMin, true)}`;
+                        subCls = 'text-amber-600 dark:text-amber-400 font-semibold';
+                      }
+                    }
+
+                    return (
+                      <div
+                        key={s.uid}
+                        ref={(el) => { rowRefs.current[s.uid] = el; }}
+                        className={`bg-white dark:bg-slate-900 transition ${
+                          isDone || isSkipped ? 'opacity-50' : ''
+                        }`}
+                      >
+                        <div
+                          onClick={() => setExpandedUid(isExpanded ? null : s.uid)}
+                          className="px-3 py-2.5 flex items-center gap-1.5 cursor-pointer active:bg-slate-50 dark:active:bg-slate-800/60"
+                        >
+                          {/* Time */}
+                          <div className="w-[62px] shrink-0 text-xs font-extrabold text-slate-900 dark:text-slate-100 tabular-nums">
+                            {isDone ? 'DONE' : isSkipped ? 'SKIP' : formatMin(s.projectedStart, false).replace(' ', '')}
+                          </div>
+
+                          {/* Stop Info */}
+                          <div className="flex-1 min-w-0 pr-1">
+                            <div className="flex items-center gap-1">
+                              <span className="text-[11px] font-bold text-slate-400">{stopNum}.</span>
+                              {s.locked && <Icons.Lock size={11} className="text-amber-500 shrink-0" />}
+                              {s.priority && <Icons.Star size={11} className="text-amber-400 fill-amber-400 shrink-0" />}
+                              <span className={`text-sm font-bold truncate ${isDone ? 'line-through' : ''}`}>
+                                {s.ride.name}
+                              </span>
+                            </div>
+                            <div className={`text-[11px] truncate ${subCls}`}>{subtitle}</div>
+                          </div>
+
+                          {/* Walk */}
+                          <div className="w-[44px] shrink-0 flex items-center justify-center gap-0.5 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                            <Icons.Footprints size={11} />
+                            <span>{s.walkMin}m</span>
+                          </div>
+
+                          {/* Pass */}
+                          <div className="w-[68px] shrink-0 flex justify-center">
+                            <span className={`px-2 py-0.5 rounded-md text-[11px] font-bold whitespace-nowrap ${passCls}`}>
+                              {passLabel}
+                            </span>
+                          </div>
+
+                          {/* Est / Now */}
+                          <div className="w-[62px] shrink-0 flex flex-col items-end">
+                            <span className={`px-2 py-0.5 rounded-md text-xs font-extrabold tabular-nums ${
+                              s.isDown
+                                ? waitPillClass('DOWN')
+                                : s.isMeal
+                                ? waitPillClass('Meal')
+                                : waitPillClass(s.effectiveWait)
+                            }`}>
+                              {s.isDown ? 'DOWN' : s.isMeal ? 'Meal' : `${s.effectiveWait}m`}
+                            </span>
+                            {!s.isMeal && (
+                              <span className="text-[10px] font-medium text-slate-400 dark:text-slate-500 mt-0.5 whitespace-nowrap">
+                                {s.llStatus === 'BOOKED_EXP' || s.llStatus === 'PLANNED_MISS'
+                                  ? `Exp ${formatMin(s.llWindowInfo.returnEndMin, true)}`
+                                  : s.llStatus === 'BOOKED_EARLY' || s.llStatus === 'PLANNED_EARLY'
+                                  ? `Open ${formatMin(s.llWindowInfo.returnStartMin, true)}`
+                                  : typeof s.liveNowWait === 'number'
+                                  ? `Now ${s.liveNowWait}m`
+                                  : 'Now Down'}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Expanded Action Drawer */}
+                        {isExpanded && (
+                          <div className="px-3 pb-3 pt-1 bg-slate-50 dark:bg-slate-800/60 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center gap-1.5">
+                            <button
+                              onClick={() => {
+                                const nextStatus = s.status === 'done' ? 'pending' : 'done';
+                                updateStop(s.uid, { status: nextStatus });
+                                if (nextStatus === 'done' && s.llStatus === 'BOOKED_OK' && s.llWindowInfo) {
+                                  scanInPass(s.llWindowInfo);
+                                }
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold flex items-center gap-1"
+                            >
+                              <Icons.Check size={12} /> {s.status === 'done' ? 'Undo Done' : 'Mark Done'}
+                            </button>
+
+                            {!followMode && (
+                              <>
+                                <button
+                                  onClick={() => moveStop(s.uid, -1)}
+                                  className="px-2 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-bold flex items-center gap-0.5"
+                                >
+                                  <Icons.ChevronUp size={13} /> Up
+                                </button>
+                                <button
+                                  onClick={() => moveStop(s.uid, 1)}
+                                  className="px-2 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-bold flex items-center gap-0.5"
+                                >
+                                  <Icons.ChevronDown size={13} /> Down
+                                </button>
+                                <button
+                                  onClick={() => updateStop(s.uid, { locked: !s.locked })}
+                                  className={`px-2.5 py-1.5 rounded-lg text-xs font-bold border ${
+                                    s.locked
+                                      ? 'bg-amber-100 text-amber-800 border-amber-300'
+                                      : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'
+                                  }`}
+                                >
+                                  {s.locked ? 'Unlock' : 'Pin'}
+                                </button>
+                                <button
+                                  onClick={() => updateStop(s.uid, { priority: !s.priority })}
+                                  className={`px-2.5 py-1.5 rounded-lg text-xs font-bold border ${
+                                    s.priority
+                                      ? 'bg-amber-100 text-amber-800 border-amber-300'
+                                      : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'
+                                  }`}
+                                >
+                                  ★ Priority
+                                </button>
+                                {!s.isMeal && (
+                                  <button
+                                    onClick={() => setManualDownOverrides((prev) => ({ ...prev, [s.rideId]: !s.isDown }))}
+                                    className={`px-2.5 py-1.5 rounded-lg text-xs font-bold border ${
+                                      s.isDown
+                                        ? 'bg-rose-600 text-white border-rose-600'
+                                        : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'
+                                    }`}
+                                  >
+                                    {s.isDown ? 'Mark Open' : 'Mark Down'}
+                                  </button>
+                                )}
+                                {s.llStatus === 'BOOKED_EXP' && s.llWindowInfo && (
+                                  <button
+                                    onClick={() => clearBookedPass(s.llWindowInfo.id)}
+                                    className="px-2.5 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-bold"
+                                  >
+                                    Clear Expired LL
+                                  </button>
+                                )}
+                                <button
+                                  onClick={() => removeStop(s.uid)}
+                                  className="px-2 py-1.5 rounded-lg bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-900 text-xs font-bold ml-auto"
+                                >
+                                  <Icons.Trash size={13} />
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Add Stop Button */}
+                <div className="p-4 flex justify-center">
+                  <button
+                    onClick={() => setAddStopOpen(true)}
+                    className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 shadow-sm"
+                  >
+                    <Icons.Plus size={14} /> Add Ride or Break
+                  </button>
+                </div>
+
+                {/* Floating Re-Optimize Button */}
+                <button
+                  onClick={() => runReoptimizer()}
+                  className="fixed right-4 bottom-20 z-20 flex items-center gap-2 px-4 py-3 rounded-full bg-indigo-600 hover:bg-indigo-700 active:scale-95 text-white font-bold text-sm shadow-lg shadow-indigo-600/30 transition"
+                >
+                  <Icons.Sparkles size={16} />
+                  <span>Re-Optimize Day</span>
+                </button>
+              </div>
+            )}
+
+            {/* ---------- TAB 2: INTERACTIVE PARK MAP ---------- */}
+            {activeTab === 'map' && (
+              <div className="p-3.5 space-y-3">
+                <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-3 shadow-sm">
+                  <div className="flex items-center justify-between mb-2">
+                    <h2 className="text-sm font-extrabold">Disneyland Route Map · Day {activeDay}</h2>
+                    <span className="text-[11px] font-semibold text-slate-500">
+                      {computedRoute.filter((s) => s.status === 'pending').length} stops remaining
+                    </span>
+                  </div>
+                  <svg viewBox="0 0 100 90" className="w-full h-auto rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-100 dark:border-slate-800">
+                    {/* Route path */}
+                    <polyline
+                      fill="none"
+                      stroke="#6366f1"
+                      strokeWidth="1.2"
+                      strokeDasharray="2.5 1.8"
+                      points={computedRoute
+                        .filter((s) => s.status !== 'skipped')
+                        .map((s) => {
+                          const c = LAND_COORDS[s.ride.land] || LAND_COORDS.HUB;
+                          return `${c.x},${c.y}`;
+                        })
+                        .join(' ')}
+                    />
+                    {/* Land nodes */}
+                    {Object.entries(LAND_COORDS).map(([key, land]) => {
+                      const landStops = computedRoute
+                        .map((s, i) => ({ ...s, num: i + 1 }))
+                        .filter((s) => s.ride.land === key && s.status !== 'skipped');
+                      return (
+                        <g key={key}>
+                          <circle cx={land.x} cy={land.y} r="6.5" fill={land.color} opacity="0.16" />
+                          <circle cx={land.x} cy={land.y} r="2.8" fill={land.color} />
+                          <text
+                            x={land.x}
+                            y={land.y + 8.5}
+                            textAnchor="middle"
+                            fontSize="3.2"
+                            fontWeight="700"
+                            className="fill-slate-600 dark:fill-slate-300"
+                          >
+                            {land.name}
+                          </text>
+                          {landStops.length > 0 && (
+                            <g>
+                              <rect x={land.x + 3.5} y={land.y - 6} width={Math.max(6, landStops.length * 4.5)} height="5" rx="2.5" fill="#4f46e5" />
+                              <text
+                                x={land.x + 3.5 + Math.max(6, landStops.length * 4.5) / 2}
+                                y={land.y - 2.3}
+                                textAnchor="middle"
+                                fontSize="2.9"
+                                fontWeight="800"
+                                fill="#ffffff"
+                              >
+                                {landStops.map((x) => x.num).join(',')}
+                              </text>
+                            </g>
+                          )}
+                        </g>
+                      );
+                    })}
+                  </svg>
+                </div>
+
+                {/* Ordered Land Sequence */}
+                <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-3 space-y-2">
+                  <div className="text-xs font-bold uppercase tracking-wider text-slate-500">Walking Sequence</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {computedRoute.map((s, idx) => (
+                      <span
+                        key={s.uid}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs font-semibold"
+                      >
+                        <span className="text-indigo-600 dark:text-indigo-400 font-extrabold">{idx + 1}.</span>
+                        <span>{s.ride.name}</span>
+                        <span className="text-[10px] text-slate-400">({formatMin(s.projectedStart, true)})</span>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* ---------- TAB 3: WAIT-TIME CURVES ---------- */}
+            {activeTab === 'charts' && (
+              <div className="p-3.5 space-y-3">
+                <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-3.5 shadow-sm space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h2 className="text-sm font-extrabold">Holiday Wait-Time Curves</h2>
+                    <span className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400">
+                      Now: {formatMin(currentMinute, true)}
+                    </span>
+                  </div>
+
+                  {/* Ride Toggle Chips */}
+                  <div className="flex flex-wrap gap-1.5">
+                    {['rise', 'indy', 'space', 'haunted', 'matterhorn', 'runaway', 'bigthunder', 'tianas'].map((id) => {
+                      const active = chartSelectedRides.includes(id);
+                      return (
+                        <button
+                          key={id}
+                          onClick={() =>
+                            setChartSelectedRides((prev) =>
+                              prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+                            )
+                          }
+                          className={`px-2.5 py-1 rounded-full text-xs font-bold border transition ${
+                            active
+                              ? 'bg-indigo-600 text-white border-indigo-600'
+                              : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                          }`}
+                        >
+                          {getRide(id).name}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* SVG Line Chart */}
+                  <svg viewBox="0 0 320 180" className="w-full h-auto">
+                    {/* Horizontal gridlines */}
+                    {[0, 30, 60, 90, 120].map((v) => {
+                      const y = 155 - (v / 120) * 135;
+                      return (
+                        <g key={v}>
+                          <line x1="28" y1={y} x2="310" y2={y} stroke="currentColor" strokeOpacity="0.1" />
+                          <text x="24" y={y + 3} textAnchor="end" fontSize="8" fill="currentColor" opacity="0.5">
+                            {v}m
+                          </text>
+                        </g>
+                      );
+                    })}
+                    {/* X-axis hours */}
+                    {[8, 11, 14, 17, 20, 23].map((h) => {
+                      const x = 28 + ((h - 8) / 15) * 282;
+                      const lbl = h === 12 ? '12P' : h > 12 ? `${h - 12}P` : `${h}A`;
+                      return (
+                        <text key={h} x={x} y="170" textAnchor="middle" fontSize="8" fill="currentColor" opacity="0.55">
+                          {lbl}
+                        </text>
+                      );
+                    })}
+                    {/* Current Time Marker */}
+                    {currentMinute >= 480 && currentMinute <= 1380 && (
+                      <line
+                        x1={28 + ((currentMinute - 480) / 900) * 282}
+                        y1="15"
+                        x2={28 + ((currentMinute - 480) / 900) * 282}
+                        y2="155"
+                        stroke="#ef4444"
+                        strokeWidth="1.5"
+                        strokeDasharray="3 2"
+                      />
+                    )}
+                    {/* Ride Curves */}
+                    {chartSelectedRides.map((id, i) => {
+                      const colors = ['#4f46e5', '#10b981', '#f59e0b', '#ec4899', '#0ea5e9', '#8b5cf6', '#ef4444', '#14b8a6'];
+                      const waits = getRide(id).waits || [];
+                      const pts = waits
+                        .map((w, idx) => `${28 + (idx / 15) * 282},${155 - (Math.min(120, w) / 120) * 135}`)
+                        .join(' ');
+                      return (
+                        <polyline
+                          key={id}
+                          fill="none"
+                          stroke={colors[i % colors.length]}
+                          strokeWidth="2.2"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          points={pts}
+                        />
+                      );
+                    })}
+                  </svg>
+                </div>
+              </div>
+            )}
+
+            {/* ---------- TAB 4: LIGHTNING LANE HUB ---------- */}
+            {activeTab === 'llhub' && (
+              <div className="p-3.5 space-y-3">
+                {/* Active Booked Passes */}
+                <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-3.5 space-y-2.5 shadow-sm">
+                  <div className="flex items-center justify-between">
+                    <h2 className="text-sm font-extrabold">Active Booked Passes (Day {activeDay})</h2>
+                    <button
+                      onClick={() => openLLModal()}
+                      className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-xs font-bold"
+                    >
+                      + Log LL
+                    </button>
+                  </div>
+                  {bookedLLs.length === 0 ? (
+                    <p className="text-xs text-slate-500">No active passes logged. Tap + Log LL to add your next booking.</p>
+                  ) : (
+                    <div className="space-y-2">
+                      {bookedLLs.map((b) => {
+                        const r = getRide(b.rideId);
+                        return (
+                          <div
+                            key={b.id}
+                            className="p-2.5 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/40 border border-indigo-100 dark:border-indigo-900 flex items-center justify-between gap-2"
+                          >
+                            <div>
+                              <div className="text-xs font-extrabold text-indigo-950 dark:text-indigo-100">
+                                ⚡ {r.name} ({b.llType === 'SP' ? 'Single Pass' : 'Multi Pass'})
+                              </div>
+                              <div className="text-[11px] text-indigo-700 dark:text-indigo-300 font-semibold">
+                                Window: {formatMin(b.returnStartMin, true)}–{formatMin(b.returnEndMin, true)} · Booked {formatMin(b.bookedAtMin, true)}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                onClick={() => scanInPass(b)}
+                                className="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold"
+                              >
+                                Scan In
+                              </button>
+                              <button
+                                onClick={() => openLLModal({
+                                  editId: b.id,
+                                  rideId: b.rideId,
+                                  returnStartMin: b.returnStartMin,
+                                  bookedAtMin: b.bookedAtMin
+                                })}
+                                className="p-1.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                              >
+                                <Icons.Edit size={13} />
+                              </button>
+                              <button
+                                onClick={() => clearBookedPass(b.id)}
+                                className="p-1.5 rounded-lg bg-white dark:bg-slate-800 text-rose-600 border border-slate-200 dark:border-slate-700"
+                              >
+                                <Icons.X size={13} />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Redeemed Today (1x/Ride/Day Rule) */}
+                <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-3.5 space-y-2">
+                  <div className="text-xs font-extrabold uppercase tracking-wider text-slate-500">
+                    Used Today (1x/Ride/Day Limit)
+                  </div>
+                  {usedLLRides.length === 0 ? (
+                    <p className="text-xs text-slate-400">None redeemed yet today.</p>
+                  ) : (
+                    <div className="flex flex-wrap gap-1.5">
+                      {usedLLRides.map((id) => (
+                        <span
+                          key={id}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-slate-100 dark:bg-slate-800 text-xs font-semibold"
+                        >
+                          <span>{getRide(id).name}</span>
+                          <button
+                            onClick={() =>
+                              setUsedLLRidesByDay((prev) => ({
+                                ...prev,
+                                [activeDay]: (prev[activeDay] || []).filter((x) => x !== id)
+                              }))
+                            }
+                            className="text-slate-400 hover:text-rose-500"
+                          >
+                            <Icons.X size={12} />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Projected Return Window Board (All 13 Multi Pass Rides - No Tiers) */}
+                <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-3.5 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <h2 className="text-sm font-extrabold">Multi Pass Return Board (No Tiers)</h2>
+                    <span className="text-[11px] font-semibold text-slate-500">If booked @ {formatMin(currentMinute, true)}</span>
+                  </div>
+                  <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {MULTI_PASS_RIDE_IDS.map((id) => {
+                      const ride = getRide(id);
+                      const used = redeemedMultiPassSet.has(id);
+                      const ret = getProjectedLLReturnStart(id, Math.max(480, currentMinute), currentMinute, liveData, effectiveDataSource);
+                      return (
+                        <div key={id} className="py-2 flex items-center justify-between gap-2">
+                          <div>
+                            <div className={`text-xs font-bold ${used ? 'line-through text-slate-400' : ''}`}>
+                              {ride.name}
+                            </div>
+                            <div className="text-[11px] text-slate-500">
+                              {used
+                                ? 'Already used today (Standby only)'
+                                : ret
+                                ? `Est. ${formatMin(ret, true)}–${formatMin(ret + 60, true)}`
+                                : 'Sold out / Closed'}
+                            </div>
+                          </div>
+                          {!used && ret && (
+                            <button
+                              onClick={() => openLLModal({ rideId: id, returnStartMin: ret, bookedAtMin: Math.max(480, currentMinute) })}
+                              className="px-2.5 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 text-xs font-bold border border-indigo-200 dark:border-indigo-800"
+                            >
+                              Log
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Reset Utilities */}
+                <div className="flex gap-2">
+                  <button
+                    onClick={() => {
+                      setRoutesByDay((prev) => ({ ...prev, [activeDay]: activeDay === 1 ? DEFAULT_DAY_1 : DEFAULT_DAY_2 }));
+                      setBookedLLsByDay((prev) => ({ ...prev, [activeDay]: DEFAULT_BOOKED_LLS[activeDay] }));
+                      setUsedLLRidesByDay((prev) => ({ ...prev, [activeDay]: [] }));
+                      showToast(`Reset Day ${activeDay} to default schedule`);
+                    }}
+                    className="flex-1 py-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs font-bold text-slate-600 dark:text-slate-300"
+                  >
+                    Reset Day {activeDay} Plan
+                  </button>
+                </div>
+              </div>
+            )}
+          </main>
+
+          {/* ================= BOTTOM NAVIGATION ================= */}
+          <nav className="fixed bottom-0 inset-x-0 z-30 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 safe-bottom">
+            <div className="grid grid-cols-4 h-14">
+              {[
+                { id: 'route', label: 'Route', IconComp: Icons.List },
+                { id: 'map', label: 'Map', IconComp: Icons.Map },
+                { id: 'charts', label: 'Charts', IconComp: Icons.BarChart },
+                { id: 'llhub', label: 'LL Hub', IconComp: Icons.Zap }
+              ].map(({ id, label, IconComp }) => {
+                const active = activeTab === id;
+                return (
+                  <button
+                    key={id}
+                    onClick={() => setActiveTab(id)}
+                    className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-bold transition ${
+                      active ? 'text-indigo-600 dark:text-indigo-400' : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    <IconComp size={18} />
+                    <span>{label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </nav>
+
+          {/* ================= LOG / EDIT LIGHTNING LANE MODAL ================= */}
+          {llModal && (
+            <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-end sm:items-center justify-center p-0 sm:p-4">
+              <div className="w-full sm:max-w-md bg-white dark:bg-slate-900 rounded-t-3xl sm:rounded-3xl p-4 pb-6 space-y-3.5 shadow-2xl max-h-[92vh] overflow-y-auto">
+                <div className="flex items-start justify-between">
+                  <div>
+                    <h3 className="text-base font-extrabold">Log Booked Lightning Lane</h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Adjust return window & booking time so &lt;2h / 2h rules stay exact
+                    </p>
+                  </div>
+                  <button
+                    onClick={() => setLlModal(null)}
+                    className="p-1.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500"
+                  >
+                    <Icons.X size={16} />
+                  </button>
+                </div>
+
+                {/* Ride Picker Grid (All 13 Multi Pass + Rise SP) */}
+                <div className="grid grid-cols-3 gap-1.5 max-h-[146px] overflow-y-auto pr-0.5">
+                  {[...MULTI_PASS_RIDE_IDS, 'rise'].map((id) => {
+                    const ride = getRide(id);
+                    const isSP = ride.llType === 'SP';
+                    const used = !isSP && redeemedMultiPassSet.has(id) && !llModal.editId;
+                    const selected = llModal.rideId === id;
+                    return (
+                      <button
+                        key={id}
+                        disabled={used}
+                        onClick={() => {
+                          const projRet =
+                            getProjectedLLReturnStart(id, llModal.bookedAtMin, currentMinute, liveData, effectiveDataSource) ??
+                            llModal.bookedAtMin + 60;
+                          setLlModal((prev) => ({
+                            ...prev,
+                            rideId: id,
+                            returnStartMin: roundTo5(projRet),
+                            bookedAtMin: Math.min(prev.bookedAtMin, roundTo5(projRet))
+                          }));
+                        }}
+                        className={`py-2 px-1.5 rounded-full text-xs font-bold truncate transition ${
+                          used
+                            ? 'bg-slate-100 dark:bg-slate-800 text-slate-300 dark:text-slate-600 line-through cursor-not-allowed'
+                            : selected
+                            ? 'bg-indigo-600 text-white shadow-sm'
+                            : isSP
+                            ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800'
+                            : 'bg-indigo-50/70 dark:bg-slate-800 text-indigo-700 dark:text-indigo-300'
+                        }`}
+                      >
+                        {isSP ? 'Rise (SP)' : ride.name}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Side-by-Side 5-Minute Scroll Wheels */}
+                <div className="grid grid-cols-2 gap-2.5">
+                  {/* Window Start Wheel */}
+                  <div className="bg-slate-50 dark:bg-slate-800/70 rounded-2xl p-2.5 space-y-1.5 border border-slate-200/70 dark:border-slate-700/70">
+                    <div className="flex items-center justify-between text-[11px] font-bold">
+                      <span className="text-slate-500 dark:text-slate-400">Window Start</span>
+                      <span className="text-indigo-600 dark:text-indigo-400">
+                        → {formatMin(llModal.returnStartMin + 60, true)}
+                      </span>
+                    </div>
+                    <TimeWheelPicker
+                      value={llModal.returnStartMin}
+                      minMin={480}
+                      maxMin={1380}
+                      onChange={(newStart) =>
+                        setLlModal((prev) => ({
+                          ...prev,
+                          returnStartMin: newStart,
+                          bookedAtMin: Math.min(prev.bookedAtMin, newStart)
+                        }))
+                      }
+                    />
+                  </div>
+
+                  {/* Booked At Wheel (Impossible times > Window Start greyed out & blocked) */}
+                  <div className="bg-slate-50 dark:bg-slate-800/70 rounded-2xl p-2.5 space-y-1.5 border border-slate-200/70 dark:border-slate-700/70">
+                    <div className="flex items-center justify-between text-[11px] font-bold">
+                      <span className="text-slate-500 dark:text-slate-400">Booked At</span>
+                      <span className="text-indigo-600 dark:text-indigo-400">
+                        Next ≤ {formatMin(Math.min(llModal.returnStartMin + 60, Math.max(480, llModal.bookedAtMin) + 120), true)}
+                      </span>
+                    </div>
+                    <TimeWheelPicker
+                      value={Math.min(llModal.bookedAtMin, llModal.returnStartMin)}
+                      minMin={450}
+                      maxMin={llModal.returnStartMin}
+                      onChange={(newBooked) =>
+                        setLlModal((prev) => ({
+                          ...prev,
+                          bookedAtMin: Math.min(newBooked, prev.returnStartMin)
+                        }))
+                      }
+                    />
+                  </div>
+                </div>
+
+                {/* Action Buttons */}
+                <div className="grid grid-cols-2 gap-2 pt-1">
+                  <button
+                    onClick={() => saveLLModal(false)}
+                    className="py-3 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100 font-bold text-sm"
+                  >
+                    Save LL
+                  </button>
+                  <button
+                    onClick={() => saveLLModal(true)}
+                    className="py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm flex items-center justify-center gap-1.5 shadow-md"
+                  >
+                    <Icons.Sparkles size={15} /> Save & Re-Optimize
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ================= ADD STOP MODAL ================= */}
+          {addStopOpen && (
+            <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-end sm:items-center justify-center p-0 sm:p-4">
+              <div className="w-full sm:max-w-md bg-white dark:bg-slate-900 rounded-t-3xl sm:rounded-3xl p-4 pb-6 space-y-3 max-h-[80vh] overflow-y-auto">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-base font-extrabold">Add Ride or Break</h3>
+                  <button onClick={() => setAddStopOpen(false)} className="p-1.5 rounded-full bg-slate-100 dark:bg-slate-800">
+                    <Icons.X size={16} />
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  {Object.values(RIDES).map((r) => (
+                    <button
+                      key={r.id}
+                      onClick={() => {
+                        setRoutesByDay((prev) => ({
+                          ...prev,
+                          [activeDay]: [
+                            ...(prev[activeDay] || []),
+                            {
+                              uid: `add-${r.id}-${Date.now()}`,
+                              rideId: r.id,
+                              access: r.group === 'meal' ? 'Meal' : 'Standby',
+                              targetMin: null,
+                              locked: false,
+                              priority: false,
+                              status: 'pending',
+                              note: r.fullName
+                            }
+                          ]
+                        }));
+                        setAddStopOpen(false);
+                        showToast(`Added ${r.name} to Day ${activeDay}`);
+                      }}
+                      className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-left"
+                    >
+                      <div className="text-xs font-bold">{r.name}</div>
+                      <div className="text-[10px] text-slate-500">{LAND_COORDS[r.land]?.name}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ================= TOAST NOTIFICATION ================= */}
+          {toast && (
+            <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-bold shadow-lg whitespace-nowrap">
+              {toast}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(
+      <ErrorBoundary>
+        <DisneylandOptimizerApp />
+      </ErrorBoundary>
+    );
+  </script>
+</body>
+</html>
